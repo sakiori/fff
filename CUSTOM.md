@@ -239,12 +239,15 @@ first version is published with a token:
 
 All Linux runners are unprivileged.
 
-- `sakiori-oss-linux-protected`: protected refs only (release tags and `main`,
-  the schedule's included), a fresh clone per job.
-- `sakiori-oss-queue`: the merge queue's pipelines, on slots of their own;
+- `linux`: protected refs only (release tags and `main`, the schedule's
+  included), a fresh clone per job.
+- `linux-intake`: the pipelines of upstream updates, whose merge requests come
+  from `git-intake/` branches, ahead of every other unprotected pipeline;
   unprotected.
-- `sakiori-oss-linux`: every other pipeline, forks' and upstream updates'
-  included; it holds no credentials.
+- `linux-queue`: the merge queue's pipelines, on slots of their own;
+  unprotected.
+- `linux-check`: every other pipeline, forks' included; it holds no
+  credentials.
 - `sakiori-oss-macos`: the darwin builds and macOS tests, for pushes and
   hand-started pipelines on `main` and release tags only; set up as _The macOS
   runner_ in git-intake's `RELEASING.md` describes, except for its two-hour
