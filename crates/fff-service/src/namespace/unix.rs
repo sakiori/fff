@@ -88,24 +88,24 @@ pub(super) fn open_private_file(dir: &OwnedFd, name: &str, create: bool) -> io::
     if !create {
         return private_file(dir, name, flags);
     }
-    let mut unsettled = None;
+    let mut unsettled = io::Error::from(io::ErrorKind::NotFound);
     for _ in 0..CREATE_ATTEMPTS {
         match private_file(dir, name, flags | OFlags::CREATE | OFlags::EXCL) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             // The same race can fail exclusive creation spuriously; a removed directory
             // keeps failing and exhausts the attempts.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                unsettled = Some(error);
+                unsettled = error;
                 continue;
             }
             result => return result,
         }
         match private_file(dir, name, flags) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => unsettled = Some(error),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => unsettled = error,
             result => return result,
         }
     }
-    Err(unsettled.expect("at least one attempt"))
+    Err(unsettled)
 }
 
 pub(super) fn create_new_private_file(dir: &OwnedFd, name: &str) -> io::Result<File> {

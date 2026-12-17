@@ -3,7 +3,8 @@
 # fallback. Hosts: x86_64 Linux (the Linux runners) and arm64 macOS (the macOS runner).
 #
 # usage: .gitlab/scripts/install-tools.sh <dir> <tool>...
-#   tools: zig, node, cargo-zigbuild, kache, cosign, jq, glab, shellcheck, git-intake, rustup
+#   tools: zig, node, cargo-zigbuild, kache, cargo-deny, cargo-shear, cosign, jq, glab, shellcheck,
+#     git-intake, rustup
 set -eu
 
 dir=${1:?usage: install-tools.sh <dir> <tool>...}
@@ -88,6 +89,19 @@ for tool in "$@"; do
         af8c4f205bde66cf650efd35d9d912f9d631e3a19cbe410850600186cb9d00f1 "$dir/download"
       tar -xf "$dir/download" -C "$dir/bin" kache kache-engine
       rm "$dir/download"
+      ;;
+    cargo-deny)
+      [ "$host" = Linux-x86_64 ] || unpinned
+      version=0.22.3
+      unpack "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/cargo-deny-$version-x86_64-unknown-linux-musl.tar.gz" \
+        f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c \
+        "cargo-deny-$version-x86_64-unknown-linux-musl/cargo-deny"
+      ;;
+    cargo-shear)
+      [ "$host" = Linux-x86_64 ] || unpinned
+      version=1.14.1
+      unpack "https://github.com/Boshen/cargo-shear/releases/download/v$version/cargo-shear-x86_64-unknown-linux-musl.tar.gz" \
+        7b4cec5ec12e22717670721ace1edbd97a65cb9e08864466d292a3009bb85d1a cargo-shear
       ;;
     cosign)
       [ "$host" = Linux-x86_64 ] || unpinned

@@ -431,6 +431,7 @@ impl Drop for Started {
 // environment, and holds none of the client's descriptors beyond its standard streams, so it
 // pins no mount or pipe of the program that started it.
 #[cfg(unix)]
+#[expect(unsafe_code, reason = "pre_exec runs code between fork and exec")]
 fn detach(command: &mut Command, _namespace: &Namespace) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
     command.env_clear();
@@ -452,20 +453,10 @@ fn detach(command: &mut Command, _namespace: &Namespace) -> io::Result<Child> {
 // limit, or, when that is unlimited, the system's per-process maximum.
 #[cfg(unix)]
 fn descriptor_bound() -> libc::c_int {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes only the struct it is given.
-    let soft = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
-        limit.rlim_cur
-    } else {
-        libc::RLIM_INFINITY
-    };
-    if soft != libc::RLIM_INFINITY {
-        return libc::c_int::try_from(soft).unwrap_or(libc::c_int::MAX);
+    match rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
+        Some(soft) => libc::c_int::try_from(soft).unwrap_or(libc::c_int::MAX),
+        None => system_descriptor_maximum(),
     }
-    system_descriptor_maximum()
 }
 
 #[cfg(target_os = "linux")]
@@ -477,6 +468,7 @@ fn system_descriptor_maximum() -> libc::c_int {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
+#[expect(unsafe_code, reason = "sysctlbyname has no safe binding")]
 fn system_descriptor_maximum() -> libc::c_int {
     let mut maximum: libc::c_int = 0;
     let mut size = std::mem::size_of::<libc::c_int>();
@@ -501,6 +493,10 @@ fn system_descriptor_maximum() -> libc::c_int {
 // and exec, so exec drops those the client inherited without that flag. Marking rather than
 // closing keeps the descriptor through which the standard library reports a failed exec.
 #[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "close_range and fcntl have no safe binding usable after fork"
+)]
 fn close_inherited_descriptors(last: libc::c_int) {
     const FIRST: libc::c_int = 3;
     #[cfg(target_os = "linux")]
@@ -533,6 +529,10 @@ fn close_inherited_descriptors(last: libc::c_int) {
 
 // The service must outlive the client's console, process group and job object.
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "the standard handles' inheritance is set through the Win32 API"
+)]
 fn detach(command: &mut Command, namespace: &Namespace) -> io::Result<Child> {
     command.current_dir(namespace.path());
     use std::os::windows::process::CommandExt;

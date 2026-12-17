@@ -23,6 +23,10 @@ fn nosigpipe(socket: impl std::os::fd::AsFd) -> io::Result<()> {
 }
 
 #[cfg(all(test, unix))]
+#[expect(
+    unsafe_code,
+    reason = "the test sets the SIGPIPE action, which has no safe binding"
+)]
 mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;

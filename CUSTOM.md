@@ -60,6 +60,28 @@ When upstream changes the Zig version it pins (workflows, `flake.nix`), change
 in the same update; the `ci-scripts` job checks `mise.toml` against upstream's
 pin.
 
+`rust-toolchain.toml` pins an exact Rust release where upstream asks for
+`stable`; keep the pin when an update touches the file. `RUSTUP_TOOLCHAIN` and
+`RUST_IMAGE` in `.gitlab-ci.yml` take the same version, which `ci-scripts`
+checks. The fork's own crate, `fff-service`, keeps its lints in its own
+manifest rather than the workspace's, which upstream's crates inherit.
+
+On a conflict in `Cargo.lock`, take upstream's file, then run
+`cargo update -p <crate>` for each crate the `cargo-deny-advisories` job names
+and commit the result with the update.
+
+### Dependency checks
+
+`deny.toml` checks every dependency. The `cargo-deny` job, for licences, bans
+and sources, blocks a merge request: only a change of the dependencies or of
+`deny.toml` fails it. The `cargo-deny-advisories` job may fail without
+blocking, because a new advisory or a yanked release can turn any pipeline
+orange, the merge queue's and the upstream update's included, without a change
+of its own. When it turns orange, a Maintainer reads the advisory and lands a
+merge request that either updates the crate (`cargo update -p <crate>`) or,
+when no fixed release can be used, adds the advisory to `ignore` with a reason
+a reader can check.
+
 ### Upstream changes to the index
 
 The fork replaced how the index keeps itself current. Upstream code under

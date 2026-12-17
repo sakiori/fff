@@ -8,6 +8,10 @@ use interprocess::local_socket::tokio::Stream;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "access control and process tokens exist only in the Win32 API"
+)]
 mod windows;
 
 #[cfg(unix)]

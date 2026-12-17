@@ -97,7 +97,7 @@ test-mcp:
 	cargo test -p fff-mcp -p fff-service -p fff-search -- $(TEST_ARGS)
 
 lint-mcp:
-	cargo clippy -p fff-mcp -p fff-service -p fff-search --all-targets -- -D warnings
+	cargo clippy -p fff-mcp -p fff-service -p fff-search --all-targets --locked -- -D warnings
 
 test-rust:
 	cargo test --workspace --no-default-features --features zlob --exclude fff-nvim --exclude fff-python -- $(TEST_ARGS)

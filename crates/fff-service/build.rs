@@ -6,8 +6,8 @@ const SOURCES: &[&str] = &["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain
 
 // Version, commit and features; a dirty tree adds a hash of its changes, so development
 // builds join neither a release's service nor that of other changes.
-fn main() {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+fn main() -> Result<(), std::env::VarError> {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR")?;
     let root = Path::new(&manifest).join("../..");
     let mut features: Vec<String> = std::env::vars()
         .filter_map(|(key, _)| key.strip_prefix("CARGO_FEATURE_").map(str::to_owned))
@@ -19,7 +19,7 @@ fn main() {
         .and_then(|_| git(&root, &["rev-parse", "HEAD"]));
     let mut hasher = blake3::Hasher::new();
     for part in [
-        std::env::var("CARGO_PKG_VERSION").unwrap(),
+        std::env::var("CARGO_PKG_VERSION")?,
         commit.clone().unwrap_or_else(|| "unknown".into()),
         features.join(","),
     ] {
@@ -42,6 +42,7 @@ fn main() {
         "cargo:rustc-env=FFF_SERVICE_BUILD_ID={}",
         hasher.finalize().to_hex()
     );
+    Ok(())
 }
 
 // Changed and untracked files by name and content, in name order, so staging a file does not

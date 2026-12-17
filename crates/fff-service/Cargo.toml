@@ -5,8 +5,15 @@ edition = "2024"
 description = "Client, protocol and namespace of the shared fff service"
 license = "MIT"
 
-[lints]
-workspace = true
+# The fork's lints, kept here because upstream's crates inherit the workspace's.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+module_inception = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+await_holding_lock = "deny"
 
 # Walker backends change what the service indexes, so they are part of its build identity.
 [features]
