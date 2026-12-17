@@ -247,11 +247,19 @@ All Linux runners are unprivileged.
 - `linux-queue`: the merge queue's pipelines, on slots of their own;
   unprotected.
 - `linux-check`: every other pipeline, forks' included; it holds no
-  credentials.
+  credentials other than the compile cache's.
 - `sakiori-oss-macos`: the darwin builds and macOS tests, for pushes and
   hand-started pipelines on `main` and release tags only; set up as _The macOS
   runner_ in git-intake's `RELEASING.md` describes, except for its two-hour
   maximum job timeout, which `macos-tests` needs.
+
+Every job of a Linux runner finds the configuration of kache, the compile
+cache, and a key for its object store (`KACHE_CONFIG`,
+`AWS_SHARED_CREDENTIALS_FILE`). On `linux` the key writes the protected
+bucket; on the unprotected runners it reads the protected bucket and reads and
+writes the merge requests' bucket, so every merge request pipeline, one a
+member runs for a fork included, can add entries that other merge requests
+reuse.
 
 A merge request from a fork outside the group finds no runner: a member with
 at least the Developer role reads the change and runs its pipeline here.

@@ -25,6 +25,9 @@
 # sakiori-oss-macos only from protected refs and runs each in a disposable macOS virtual machine.
 # Release jobs run only in this project. Tools are pinned by version and SHA-256 in
 # .gitlab/scripts/install-tools.sh, images by digest.
+#
+# The merge request jobs that compile Rust on Linux share compiled crates through kache (.kache),
+# the compile cache the runners provide; the runner's cache keeps downloads only.
 
 workflow:
   rules:
@@ -121,7 +124,40 @@ default:
     paths:
       - .cargo/registry/index
       - .cargo/registry/cache
-      - target/
+
+# kache, the compile cache of the group's Linux runners, which provide its configuration and
+# credentials (KACHE_CONFIG, AWS_SHARED_CREDENTIALS_FILE) in every job. Jobs of protected refs
+# write the protected bucket; merge requests read it and write their own. In this project no
+# pipeline of a protected ref compiles with kache: the release and rehearsal builds keep no
+# cache (build-linux) and the macOS jobs are on another runner, so merge requests reuse only
+# what other merge requests wrote. A job that defines its own before_script or after_script
+# replaces this one's and takes it in with !reference [.kache, before_script] and
+# !reference [.kache, after_script]. The after_script runs in a new shell, passed or failed:
+# it shows the hit rate and lets the daemon send what is still queued, failing the job on
+# neither.
+.kache:
+  variables:
+    RUSTC_WRAPPER: kache
+    CARGO_INCREMENTAL: "0"
+    # Outside the project directory, which no runner cache keeps.
+    KACHE_CACHE_DIR: /tmp/kache
+  before_script:
+    - .gitlab/scripts/install-tools.sh "$TOOLS" kache
+    - export PATH="$TOOLS/bin:$PATH"
+    - kache --version
+  after_script:
+    - export PATH="$TOOLS/bin:$PATH"
+    - timeout 60 kache stats || true
+    - timeout 60 kache daemon stop || true
+
+# The merge request checks that compile Rust.
+.check-rust:
+  extends:
+    - .check
+    - .kache
+  before_script:
+    - !reference [.zig, before_script]
+    - !reference [.kache, before_script]
 
 fmt:
   extends: .check
@@ -132,13 +168,13 @@ fmt:
     - cargo fmt --all -- --check
 
 clippy:
-  extends: .check
+  extends: .check-rust
   script:
     - rustup component add clippy
     - cargo clippy --no-default-features --features zlob -- -D warnings
 
 lint-mcp:
-  extends: .check
+  extends: .check-rust
   script:
     - rustup component add clippy
     - make lint-mcp
@@ -159,7 +195,7 @@ ci-scripts:
 # The full test suite with the OS event service behind the watchers (inotify here): no polling
 # interval and no skipped tests, unlike the checks of .git-intake.toml.
 native-tests:
-  extends: .check
+  extends: .check-rust
   timeout: 1h
   script:
     - make test-rust
@@ -208,7 +244,7 @@ mr-title:
 
 # The Node package's tests against a release build of libfff_c and fff-mcp.
 node-tests:
-  extends: .check
+  extends: .check-rust
   timeout: 1h
   script:
     - .gitlab/scripts/install-tools.sh "$TOOLS" node
@@ -359,10 +395,18 @@ release-version:
     expire_in: 30 days
 
 # A merge request that can change the build builds every Linux target with the committed
-# version, so a release never meets a broken build for the first time.
+# version, so a release never meets a broken build for the first time. kache keys a crate on the
+# environment values its code reads, so fff-service's build identity (FFF_SERVICE_BUILD_ID, set
+# by its build script from the commit) misses on every new commit: a restored binary never
+# carries another commit's identity, checked by building two commits that differ only in it.
 check-build-linux:
-  extends: .build-linux
+  extends:
+    - .build-linux
+    - .kache
   needs: []
+  before_script:
+    - !reference [.zig, before_script]
+    - !reference [.kache, before_script]
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
@@ -385,10 +429,9 @@ check-build-linux:
     paths:
       - .cargo/registry/index
       - .cargo/registry/cache
-      - target/
 
 # A release build depends on the tag's commit and the pinned image and tools only, so it
-# restores no cache.
+# restores no cache, kache's included.
 build-linux:
   extends: .build-linux
   needs:

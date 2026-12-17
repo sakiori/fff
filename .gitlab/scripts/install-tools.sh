@@ -3,7 +3,7 @@
 # fallback. Hosts: x86_64 Linux (the Linux runners) and arm64 macOS (the macOS runner).
 #
 # usage: .gitlab/scripts/install-tools.sh <dir> <tool>...
-#   tools: zig, node, cargo-zigbuild, cosign, jq, glab, shellcheck, git-intake, rustup
+#   tools: zig, node, cargo-zigbuild, kache, cosign, jq, glab, shellcheck, git-intake, rustup
 set -eu
 
 dir=${1:?usage: install-tools.sh <dir> <tool>...}
@@ -79,6 +79,15 @@ for tool in "$@"; do
       unpack "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$version/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" \
         f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2 \
         cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+      ;;
+    kache)
+      # The compile cache of the Linux jobs: kache and the kache-engine it runs, side by side.
+      [ "$host" = Linux-x86_64 ] || unpinned
+      version=2.5.1
+      fetch "https://github.com/kunobi-ninja/kache/releases/download/v$version/kache-x86_64-unknown-linux-musl.tar.gz" \
+        af8c4f205bde66cf650efd35d9d912f9d631e3a19cbe410850600186cb9d00f1 "$dir/download"
+      tar -xf "$dir/download" -C "$dir/bin" kache kache-engine
+      rm "$dir/download"
       ;;
     cosign)
       [ "$host" = Linux-x86_64 ] || unpinned
