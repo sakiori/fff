@@ -1,10 +1,11 @@
-# Pipelines of sakiori-oss/fff on GitLab.com. CUSTOM.md describes the release process and the
-# project settings it relies on.
+# Pipelines of sakiori-oss/fff on GitLab.com, on the shared CI flow of sakiori-oss/ci, whose
+# README describes the components included below and the project settings they rely on. CUSTOM.md
+# describes the release process and this project's settings.
 #
 # - Merge request: fmt, clippy, lint-mcp, fff-service, cargo-deny, cargo-deny-advisories (allowed
-#   to fail), ci-scripts, native-tests, node-tests and node-contract on Linux, mr-title when the
-#   merge request lands squashed, and check-build-linux, the Linux release builds, when a change
-#   can affect the build.
+#   to fail), ci-scripts, zig-pin, native-tests, node-tests and node-contract on Linux, mr-title
+#   when the merge request lands squashed, check-build-linux, the Linux release builds, when a
+#   change can affect the build, and the flow's sakiori-ci-tool-versions.
 # - Push to main: macos-tests, the native suite on the macOS runner.
 # - Schedule on main: git-intake-sync takes upstream through a merge request, and release-tag
 #   checks the tip's contract and cuts the next v<x.y.z> on it when its commits ask for one, once
@@ -14,53 +15,45 @@
 # - Started by hand on main: a rehearsal of a release with the version <x.y.z>-rehearsal.<day>,
 #   whose rehearse-npm only reads the registry; nothing is signed or published.
 #
-# Linux jobs run on one of the group's x86_64 Linux runners, except publish-npm, which npm's
-# trusted publishing keeps on GitLab.com's shared runners. A pipeline that GitLab runs for a
-# protected ref, the release tags' and the default branch's, uses the runner tagged linux, which
-# takes protected refs only; the pipelines of an upstream update, whose merge requests come from
-# git-intake/ branches, use the unprotected one tagged linux-intake; the merge queue's pipelines,
-# which sakiori-merge starts for a head it rebased, use the unprotected one tagged linux-queue;
-# every other pipeline, the other merge request pipelines among them, uses the one tagged
-# linux-check. Apple's SDK may be used only on Apple hardware, so darwin targets
-# build natively on the forks' Apple silicon runner, which takes this project's jobs tagged
+# The flow's pipeline component chooses each pipeline's runner: a pipeline of a protected ref, a
+# release tag's or the default branch's, runs on the group's runner tagged linux, which takes
+# protected refs only, and clones a fresh working copy for each job; every other pipeline runs on
+# an unprotected one. publish-npm alone runs on GitLab.com's shared runners, which npm's trusted
+# publishing requires. Apple's SDK may be used only on Apple hardware, so darwin targets build
+# natively on the forks' Apple silicon runner, which takes this project's jobs tagged
 # sakiori-oss-macos only from protected refs and runs each in a disposable macOS virtual machine.
-# Release jobs run only in this project. Tools are pinned by version and SHA-256 in
-# .gitlab/scripts/install-tools.sh, images by digest.
+# Release jobs run only in this project.
+#
+# The version of the flow pinned below pins the job images, each by tag and digest, and every tool
+# the jobs run, from the flow's list of tool versions (mise.toml of sakiori-oss/ci at that version,
+# "the list" below). The Linux jobs run in the flow's Rust image, or in its Node.js image where
+# they run only Node.js, and the flow's tools component installs the list's Node.js in the Rust
+# jobs that need it and the list's Rust, Zig and Node.js on macOS. This file pins only the macOS
+# virtual machine image, and the jobs install no system package.
 #
 # The merge request jobs that compile Rust on Linux share compiled crates through kache (.kache),
 # the compile cache the runners provide; the runner's cache keeps downloads only.
 
-workflow:
-  rules:
-    # Merge request pipelines, release tags and the default branch's pushes, schedules and
-    # pipelines started by hand or by the API run; no other pipeline does.
-    - if: $CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
-      when: never
-    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
-      when: never
-    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE !~ /^(push|schedule|web|api)$/
-      when: never
-    # GitLab gives a pipeline protected runners exactly when CI_COMMIT_REF_PROTECTED is true. The
-    # protected runner runs build code, dependencies' build scripts included, beside the jobs that
-    # hold credentials, so each of its jobs clones a fresh working copy.
-    - if: $CI_COMMIT_REF_PROTECTED == "true"
-      variables:
-        LINUX_RUNNER: linux
-        GIT_STRATEGY: clone
-    # An upstream update's pipelines run first, ahead of every other unprotected pipeline.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^git-intake\//
-      variables:
-        LINUX_RUNNER: linux-intake
-    # The merge queue's pipeline, of a head the queue rebased and lands on success, runs on slots
-    # no other pipeline takes, so a landing never waits behind other merge requests' checks.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $GITLAB_USER_LOGIN == "sakiori-merge"
-      variables:
-        LINUX_RUNNER: linux-queue
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_TAG || $CI_COMMIT_BRANCH
-      variables:
-        LINUX_RUNNER: linux-check
-  auto_cancel:
-    on_new_commit: none
+include:
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.5.1
+    inputs:
+      skip:
+        # Merge request pipelines, release tags and the default branch's pushes, schedules and
+        # pipelines started by hand or by the API run; no other pipeline does.
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+          when: never
+        - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+          when: never
+        - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE !~ /^(push|schedule|web|api)$/
+          when: never
+  - component: gitlab.com/sakiori-oss/ci/rust@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/tools@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/upstream-sync@0.5.1
+    inputs:
+      stage: check
+      rules:
+        - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_PROJECT_PATH == "sakiori-oss/fff"
 
 stages:
   - check
@@ -72,99 +65,32 @@ stages:
 
 variables:
   GIT_DEPTH: "1"
-  # The toolchain of every job, the one rust-toolchain.toml pins; ci-scripts checks that the
-  # three agree.
-  RUSTUP_TOOLCHAIN: "1.100.1"
-  RUST_IMAGE: rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
   # Cirrus Labs' macOS 26 base image with the Xcode Command Line Tools, gitlab-runner and Rosetta.
   MACOS_IMAGE: ghcr.io/cirruslabs/macos-tahoe-base@sha256:4aaa751fa7538902d73c767f27a066fc87e83f183069da4e4b5022863abd4c77
-  CARGO_HOME: $CI_PROJECT_DIR/.cargo
-  CARGO_TERM_COLOR: always
-  TOOLS: $CI_PROJECT_DIR/.tools
-  # The git-intake release the release jobs install, with its x86_64-unknown-linux-musl
-  # archive's SHA-256.
-  GIT_INTAKE_VERSION: "0.5.3"
-  GIT_INTAKE_SHA256_X86_64_LINUX: c9cbd2c32e2651454648f163f438865351a28fe395aab773b380d47bc204f90d
 
-default:
-  image: $RUST_IMAGE
-  tags:
-    - $LINUX_RUNNER
-  interruptible: false
-  retry:
-    max: 1
-    when:
-      - runner_system_failure
-      - runner_external_dependency_failure
-      - runner_interrupted
-      - stuck_pending_with_matching_runners
-      - stuck_pending_no_matching_runners
-      - no_updates_running
-      - no_updates_canceling
-
-# Zig for zlob, and libclang, which zlob's bindgen loads, from the image's Debian release.
-.zig:
+# Building zlob takes Zig and the libclang that zlob's bindgen loads; the Rust image carries both,
+# the list's Zig and Debian's clang.
+.zlob:
   before_script:
-    - apt-get update -qq
-    - apt-get install -y -qq --no-install-recommends libclang-dev > /dev/null
-    - .gitlab/scripts/install-tools.sh "$TOOLS" zig
-    - export PATH="$TOOLS/bin:$PATH"
     - zig version
     - cargo --version
 
 .check:
-  extends: .zig
+  extends: .cargo-cache
   stage: check
   needs: []
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  cache:
-    key:
-      files:
-        - Cargo.lock
-      prefix: $CI_JOB_NAME_SLUG
-    paths:
-      - .cargo/registry/index
-      - .cargo/registry/cache
 
-# kache, the compile cache of the group's Linux runners, which provide its configuration and
-# credentials (KACHE_CONFIG, AWS_SHARED_CREDENTIALS_FILE) in every job. Jobs of protected refs
-# write the protected bucket; merge requests read it and write their own. In this project no
-# pipeline of a protected ref compiles with kache: the release and rehearsal builds keep no
-# cache (build-linux) and the macOS jobs are on another runner, so merge requests reuse only
-# what other merge requests wrote. A job that defines its own before_script or after_script
-# replaces this one's and takes it in with !reference [.kache, before_script] and
-# !reference [.kache, after_script]. The after_script runs in a new shell, passed or failed:
-# it shows the hit rate and lets the daemon send what is still queued, failing the job on
-# neither.
-.kache:
-  variables:
-    RUSTC_WRAPPER: kache
-    CARGO_INCREMENTAL: "0"
-    # Outside the project directory, which no runner cache keeps.
-    KACHE_CACHE_DIR: /tmp/kache
-  before_script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" kache
-    - export PATH="$TOOLS/bin:$PATH"
-    - kache --version
-  after_script:
-    - export PATH="$TOOLS/bin:$PATH"
-    - timeout 60 kache stats || true
-    - timeout 60 kache daemon stop || true
-
-# The merge request checks that compile Rust.
+# The merge request checks that compile Rust with zlob.
 .check-rust:
   extends:
     - .check
+    - .zlob
     - .kache
-  before_script:
-    - !reference [.zig, before_script]
-    - !reference [.kache, before_script]
 
 fmt:
   extends: .check
-  before_script:
-    - rustup component add rustfmt
   cache: []
   script:
     - cargo fmt --all -- --check
@@ -172,24 +98,21 @@ fmt:
 clippy:
   extends: .check-rust
   script:
-    - rustup component add clippy
     - cargo clippy --no-default-features --features zlob -- -D warnings
 
 lint-mcp:
   extends: .check-rust
   script:
-    - rustup component add clippy
     - make lint-mcp
 
 # The checks of the fork's own crate beyond lint-mcp, which lints it, and test-rust and
 # test-mcp, which test it: unused dependencies, and clippy on Windows, whose code no other job
 # compiles. Neither needs Zig, libclang or C code.
 fff-service:
-  extends: .check-rust
+  extends:
+    - .check
+    - .kache
   before_script:
-    - !reference [.kache, before_script]
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cargo-shear
-    - rustup component add clippy
     - rustup target add x86_64-pc-windows-msvc
   script:
     - cargo shear --locked -p fff-service
@@ -198,43 +121,28 @@ fff-service:
 # Dependencies as deny.toml configures them. Licences, bans and sources change only with a
 # change here and block it; an advisory or yank can be published at any time, so it shows as a
 # warning instead of stopping merge requests, the merge queue and upstream updates (CUSTOM.md).
-.cargo-deny:
-  extends: .check
-  before_script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cargo-deny
-    - export PATH="$TOOLS/bin:$PATH"
-
 cargo-deny:
-  extends: .cargo-deny
+  extends: .check
   script:
     - cargo deny --locked check bans licenses sources
 
 cargo-deny-advisories:
-  extends: .cargo-deny
+  extends: .check
   allow_failure: true
   script:
     - cargo deny --locked check advisories
 
-# The pipeline's scripts: executable in git, shellcheck clean, the Zig pin upstream's, and the
-# toolchain of the jobs the one rust-toolchain.toml pins. Of RUST_IMAGE only the tag is compared;
-# its digest is trusted to belong to that tag.
+# The scripts are checked by the flow's ci-scripts, in this project's stage.
 ci-scripts:
+  stage: check
+
+# mise.toml pins the Zig of upstream's workflows and flake.nix (CUSTOM.md); the flow's
+# sakiori-ci-tool-versions checks that it is the list's.
+zig-pin:
   extends: .check
-  before_script: []
   cache: []
   script:
-    - |
-      plain=$(git ls-files -s -- '.gitlab/scripts/*.sh' | grep -v '^100755 ' || true)
-      [ -z "$plain" ] || { printf 'not executable in git (git update-index --chmod=+x):\n%s\n' "$plain" >&2; exit 1; }
-    - .gitlab/scripts/install-tools.sh "$TOOLS" shellcheck
-    - '"$TOOLS/bin/shellcheck" .gitlab/scripts/*.sh'
     - .gitlab/scripts/check-zig-pin.sh
-    - |
-      grep -qx "channel = \"$RUSTUP_TOOLCHAIN\"" rust-toolchain.toml &&
-        case "$RUST_IMAGE" in "rust:$RUSTUP_TOOLCHAIN-"*) ;; *) false ;; esac || {
-        echo "rust-toolchain.toml, RUSTUP_TOOLCHAIN and RUST_IMAGE must name one Rust version" >&2
-        exit 1
-      }
 
 # The full test suite with the OS event service behind the watchers (inotify here): no polling
 # interval and no skipped tests, unlike the checks of .git-intake.toml.
@@ -250,12 +158,13 @@ native-tests:
 # The contract check runs git intake, which reads the full history; it compares with the release
 # tags, which the job fetches with the target branch. Also the tests of the release scripts.
 node-contract:
-  extends: .check
+  extends:
+    - .check
+    - .tools
+  image: $NODE_IMAGE
   variables:
     GIT_DEPTH: "0"
-  before_script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" node git-intake
-    - export PATH="$TOOLS/bin:$PATH"
+    SAKIORI_CI_TOOLS: git-intake
   cache: []
   script:
     - (cd packages && npm ci --workspace fff-node --ignore-scripts --no-audit --no-fund)
@@ -270,11 +179,9 @@ node-contract:
 # release by, so the title is a Conventional Commit. The update's merge requests land unsquashed.
 mr-title:
   extends: .check
+  image: $NODE_IMAGE
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SQUASH_ON_MERGE == "true"
-  before_script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" node
-    - export PATH="$TOOLS/bin:$PATH"
   cache: []
   script:
     - (cd .gitlab/scripts && npm ci --ignore-scripts --no-audit --no-fund)
@@ -286,65 +193,20 @@ mr-title:
         exit 1
       }
 
-# The Node package's tests against a release build of libfff_c and fff-mcp.
+# The Node package's tests against a release build of libfff_c and fff-mcp, with the list's
+# Node.js beside the Rust image's tools.
 node-tests:
   extends: .check-rust
   timeout: 1h
+  variables:
+    SAKIORI_CI_TOOLS: node
+  before_script:
+    - !reference [.zlob, before_script]
+    - !reference [.tools, before_script]
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" node
     - node --version
     - (cd packages && npm ci --workspace fff-node --ignore-scripts --no-audit --no-fund)
     - make test-node
-
-# git-intake from its release archive, for the jobs that run it; they need the full history.
-.git-intake:
-  variables:
-    GIT_DEPTH: "0"
-  before_script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" git-intake
-    - export PATH="$TOOLS/bin:$PATH"
-
-# The schedule's jobs push and open merge requests with GITLAB_TOKEN, the token of the group's
-# release bot, whose pushes start pipelines. The variable is scoped to the git-intake
-# environment, which only these jobs name.
-.git-intake-bot:
-  stage: check
-  needs: []
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_PROJECT_PATH == "sakiori-oss/fff"
-  environment:
-    name: git-intake
-    action: prepare
-  variables:
-    GIT_DEPTH: "0"
-  before_script:
-    - '[ -n "${GITLAB_TOKEN:-}" ] || { echo "GITLAB_TOKEN is not set; CUSTOM.md, Project settings, describes it" >&2; exit 1; }'
-    - .gitlab/scripts/install-tools.sh "$TOOLS" git-intake
-    - export PATH="$TOOLS/bin:$PATH"
-    - git config user.name Sakiori
-    - git config user.email oss@sakiori.app
-    - git remote set-url origin "$CI_PROJECT_URL.git"
-    # The runner's own git configuration, included from the clone's and from the
-    # global one, carries the job token: a rewrite of the server's URLs into ones
-    # with the token, and a credential helper. The job drops both and answers
-    # with GITLAB_TOKEN alone, to this server alone.
-    - export GIT_CONFIG_GLOBAL="$(mktemp)"
-    - git config --local --unset-all include.path || true
-    - git config --unset-all credential.helper || true
-    - git config --add "credential.$CI_SERVER_URL.helper" ''
-    - git config --add "credential.$CI_SERVER_URL.helper" '!f() { echo username=oauth2; echo "password=$GITLAB_TOKEN"; }; f'
-    - |
-      case "$(git remote get-url --push origin)" in
-        *@*) echo "git rewrites the push URL to carry credentials; it must reach the server without them" >&2; exit 1 ;;
-      esac
-      answer=$(printf 'url=%s\n\n' "$CI_PROJECT_URL.git" | GIT_TERMINAL_PROMPT=0 git credential fill | sed -n 's/^password=//p')
-      [ "$answer" = "$GITLAB_TOKEN" ] || { echo "git answers the server with a credential other than GITLAB_TOKEN" >&2; exit 1; }
-
-git-intake-sync:
-  extends: .git-intake-bot
-  resource_group: git-intake-sync
-  script:
-    - git intake sync
 
 # publish-npm is the only job on GitLab.com's shared runners, and the group's compute quota pays
 # for it. A release whose npm job cannot run is not cut. COMPUTE_QUOTA_TOKEN is scoped to the
@@ -352,6 +214,7 @@ git-intake-sync:
 compute-quota:
   stage: check
   needs: []
+  interruptible: false
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_PROJECT_PATH == "sakiori-oss/fff"
   environment:
@@ -362,32 +225,43 @@ compute-quota:
     # publish-npm takes under two minutes; the rest covers a retry.
     PUBLISH_NPM_MINUTES: "10"
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" jq
-    - export PATH="$TOOLS/bin:$PATH"
     - .gitlab/scripts/check-compute-quota.sh "$PUBLISH_NPM_MINUTES"
 
 # The contract check runs on the tip first: a release cut after a merge request's pipeline can
-# change the release that pipeline compared with, so release-tag cuts nothing the tip does not mark.
+# change the release that pipeline compared with, so release-tag cuts nothing the tip does not
+# mark. git intake creates the tag through GitLab's API with the release bot's GITLAB_TOKEN, so
+# the bot's account is its tagger. The list's Node.js is installed first, without the token in
+# its environment.
 release-tag:
   extends: .git-intake-bot
   needs:
     - job: compute-quota
+  retry: 0
   resource_group: release-tag
+  variables:
+    SAKIORI_CI_TOOLS: node
+  before_script:
+    - ci_bot_token=${GITLAB_TOKEN:-} && unset GITLAB_TOKEN
+    - !reference [.tools, before_script]
+    - export GITLAB_TOKEN="$ci_bot_token" && unset ci_bot_token
+    - !reference [.git-intake-bot, before_script]
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" node
     - git fetch --quiet --no-tags --prune origin '+refs/tags/v*:refs/tags/v*'
       "+refs/heads/$CI_DEFAULT_BRANCH:refs/remotes/origin/$CI_DEFAULT_BRANCH"
     - git checkout --quiet --detach "origin/$CI_DEFAULT_BRANCH"
     - node .gitlab/scripts/contract-check.mjs
     - git intake release tag
 
-# A release builds nothing before its tag passes the check; the notes are written with it.
+# A release builds nothing before its tag passes the check; the notes are written with it. git
+# intake reads the full history.
 release-check:
-  extends: .git-intake
   stage: check
   needs: []
+  interruptible: false
   rules:
     - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
+  variables:
+    GIT_DEPTH: "0"
   script:
     - git intake release check
     - git intake release notes > release-notes.md
@@ -400,14 +274,16 @@ release-check:
 # The version of every build and package: RELEASE_VERSION, the tag's x.y.z or a rehearsal's
 # <x.y.z>-rehearsal.<YYYYMMDD>, and RELEASE_UPSTREAM, the upstream release it carries.
 release-version:
-  extends: .git-intake
   stage: check
   needs:
     - job: release-check
       optional: true
+  interruptible: false
   rules:
     - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
     - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
+  variables:
+    GIT_DEPTH: "0"
   script:
     - git intake release version --dotenv > release.env
     - cat release.env
@@ -416,9 +292,9 @@ release-version:
       dotenv: release.env
 
 # Each build leaves the native files of its platform package in native/ and, for musl and
-# darwin, the fff-mcp archive in dist/ (build-release.sh).
+# darwin, the fff-mcp archive in dist/ (build-release.sh). cargo-zigbuild is the image's.
 .build-linux:
-  extends: .zig
+  extends: .zlob
   stage: build
   timeout: 1h
   parallel:
@@ -429,7 +305,6 @@ release-version:
           - x86_64-unknown-linux-gnu
           - aarch64-unknown-linux-gnu
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cargo-zigbuild
     - if [ -n "${RELEASE_VERSION:-}" ]; then .gitlab/scripts/stamp-version.sh "$RELEASE_VERSION+$RELEASE_UPSTREAM"; fi
     - .gitlab/scripts/build-release.sh "$TARGET"
   artifacts:
@@ -448,9 +323,6 @@ check-build-linux:
     - .build-linux
     - .kache
   needs: []
-  before_script:
-    - !reference [.zig, before_script]
-    - !reference [.kache, before_script]
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
@@ -474,35 +346,38 @@ check-build-linux:
       - .cargo/registry/index
       - .cargo/registry/cache
 
-# A release build depends on the tag's commit and the pinned image and tools only, so it
-# restores no cache, kache's included.
+# A release build depends on the tag's commit and the flow's image only, so it restores no cache.
+# It does not compile through kache either: kache would serve the dependencies, which take under
+# a minute of its eight, and the workspace's own crates, which take the rest, are compiled anew.
 build-linux:
   extends: .build-linux
   needs:
     - job: release-version
+  interruptible: false
   rules:
     - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
     - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
   cache: []
 
 # Jobs of the macOS runner. Each runs in a virtual machine cloned from MACOS_IMAGE and deleted
-# after it, which caches nothing; the pinned rustup-init installs the toolchain into the job.
+# after it, which caches nothing. The flow's tools component installs the list's Rust, with
+# rustup's installer the list pins, into the job's own RUSTUP_HOME and CARGO_HOME, and the list's
+# Zig and Node.js.
 .macos:
   image: $MACOS_IMAGE
   tags:
     - sakiori-oss-macos
+  interruptible: false
   cache: []
   variables:
     GIT_STRATEGY: clone
     RUSTUP_HOME: $CI_PROJECT_DIR/.rustup
+    SAKIORI_CI_TOOLS: rust zig node
   before_script:
     # The runner refuses any other job before it starts a virtual machine; the job does again.
     - |
       [ "${CI_COMMIT_REF_PROTECTED:-}" = true ] || { echo "the macOS runner takes protected refs only" >&2; exit 1; }
-    - .gitlab/scripts/install-tools.sh "$TOOLS" rustup zig node
-    - env -u RUSTUP_TOOLCHAIN "$TOOLS/bin/rustup-init" -y --quiet --no-modify-path --profile minimal --default-toolchain none
-    - export PATH="$CARGO_HOME/bin:$TOOLS/bin:$PATH"
-    - rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+    - !reference [.tools, before_script]
     - zig version
     - cargo --version
 
@@ -548,18 +423,18 @@ macos-tests:
 # The npm tarballs of @sakiori/fff-node and its six platform packages.
 pack-npm:
   stage: pack
+  image: $NODE_IMAGE
   needs:
     - job: build-linux
       artifacts: true
     - job: build-darwin
       artifacts: true
     - job: release-version
+  interruptible: false
   rules:
     - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
     - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" node
-    - export PATH="$TOOLS/bin:$PATH"
     - .gitlab/scripts/pack-npm.sh
   artifacts:
     paths:
@@ -567,6 +442,7 @@ pack-npm:
     expire_in: 30 days
 
 # The only job besides publish-npm that holds an ID token for Sigstore; it runs no build code.
+# cosign is the image's.
 sign:
   stage: sign
   needs:
@@ -574,14 +450,14 @@ sign:
       artifacts: true
     - job: build-darwin
       artifacts: true
+  interruptible: false
+  retry: 0
   rules:
     - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
   id_tokens:
     SIGSTORE_ID_TOKEN:
       aud: sigstore
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" cosign
-    - export PATH="$TOOLS/bin:$PATH"
     - .gitlab/scripts/sign.sh
   artifacts:
     paths:
@@ -590,9 +466,9 @@ sign:
 
 .npm:
   stage: publish
+  image: $NODE_IMAGE
+  interruptible: false
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" node
-    - export PATH="$TOOLS/bin:$PATH"
     - npm --version
     - node .gitlab/scripts/publish-npm.mjs $PUBLISH_NPM_FLAGS
 
@@ -611,6 +487,7 @@ publish-npm:
       artifacts: false
     - job: sign
       artifacts: false
+  retry: 0
   rules:
     - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
   environment:
@@ -640,6 +517,7 @@ rehearse-npm:
   variables:
     PUBLISH_NPM_FLAGS: --check
 
+# jq is the image's.
 publish:
   stage: publish
   needs:
@@ -649,12 +527,12 @@ publish:
       artifacts: false
     - job: macos-tests
       artifacts: false
+  interruptible: false
+  retry: 0
   rules:
     - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
   resource_group: release-publish
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" jq
-    - export PATH="$TOOLS/bin:$PATH"
     - .gitlab/scripts/publish.sh
   artifacts:
     paths:
@@ -669,10 +547,10 @@ release:
       artifacts: true
     - job: publish
       artifacts: true
+  interruptible: false
+  retry: 0
   rules:
     - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
   resource_group: release-publish
   script:
-    - .gitlab/scripts/install-tools.sh "$TOOLS" glab jq
-    - export PATH="$TOOLS/bin:$PATH"
     - .gitlab/scripts/release.sh

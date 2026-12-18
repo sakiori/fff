@@ -4,7 +4,7 @@
 # (release-links.json). Once it exists, git intake counts the release as published. A release
 # that exists already is left alone when it links exactly these files, and is an error otherwise.
 #
-# usage: .gitlab/scripts/release.sh   (in a tag pipeline, with glab and jq on the PATH)
+# usage: .gitlab/scripts/release.sh   (in a tag pipeline, with jq on the PATH)
 set -eu
 
 tag=${CI_COMMIT_TAG:?not a tag pipeline}
@@ -20,9 +20,16 @@ status=$(curl --silent --show-error --retry 4 --header "JOB-TOKEN: $CI_JOB_TOKEN
   { echo "cannot tell whether the release $tag exists" >&2; exit 1; }
 case "$status" in
   404)
-    # glab sends the job token as a JOB-TOKEN header, which the Releases API accepts.
-    GLAB_ENABLE_CI_AUTOLOGIN=true glab release create "$tag" --no-update --ref "$CI_COMMIT_SHA" \
-      --name "$tag" --notes-file release-notes.md --assets-links "$(cat release-links.json)"
+    jq -n --arg tag "$tag" --arg ref "$CI_COMMIT_SHA" --rawfile notes release-notes.md \
+      --slurpfile links release-links.json \
+      '{tag_name: $tag, ref: $ref, name: $tag, description: $notes, assets: {links: $links[0]}}' > "$tmp/create.json"
+    curl --fail-with-body --silent --show-error --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+      --header "Content-Type: application/json" --data-binary "@$tmp/create.json" --output "$tmp/created.json" \
+      "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases" || {
+      cat "$tmp/created.json" >&2 2>/dev/null || true
+      echo "GitLab did not create the release $tag" >&2
+      exit 1
+    }
     echo "released $tag"
     ;;
   200)

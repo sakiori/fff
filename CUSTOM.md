@@ -27,8 +27,9 @@ rewritten. Merges fast-forward; _Squash commits_ is ticked by default.
   conflict, rebase it onto `main`, the only rewrite allowed, and queue it
   again.
 - A merge request from a fork outside the group stays out of the queue: a
-  Maintainer unassigns the queued ones, runs its pipeline rebased onto `main`,
-  merges it once it passes, then queues the held ones again.
+  Maintainer unassigns the queued ones, pushes its commits rebased onto `main`
+  to a branch here, merges that branch's merge request once its pipeline
+  passes, then queues the held ones again.
 - The upstream update (`git-intake/update`) stays out of the queue and lands
   **without squashing or rebasing**: its merge commit carries upstream's
   history and git intake's sync record, so leave _Squash commits_ unticked.
@@ -42,7 +43,7 @@ The native suite and `make test-node` run on macOS only after the merge, in
 
 ## Upstream updates
 
-[git intake](https://gitlab.com/sakiori-oss/git-intake) 0.5.3 or later takes
+[git intake](https://gitlab.com/sakiori-oss/git-intake) 0.7.2 or later takes
 upstream in, as `.git-intake.toml` configures. The daily `git-intake-sync` job
 opens the update's merge request or catches it up with `main`. A conflict
 fails the job; resolve it in a clone, against the intended behavior of both
@@ -55,15 +56,25 @@ git intake verify     # optional: the install and checks of .git-intake.toml
 git intake finish     # pushes the update to its merge request
 ```
 
-When upstream changes the Zig version it pins (workflows, `flake.nix`), change
-`mise.toml` and the version and checksums in `.gitlab/scripts/install-tools.sh`
-in the same update; the `ci-scripts` job checks `mise.toml` against upstream's
-pin.
+The pipeline runs on the shared CI flow of
+[sakiori-oss/ci](https://gitlab.com/sakiori-oss/ci), at the version every
+`include` line of `.gitlab-ci.yml` names; its README says what each component
+does and what it relies on. That version pins the job images and every tool
+the jobs run, Rust, Zig and Node.js among them, through the flow's list of tool
+versions (`mise.toml` of `sakiori-oss/ci` at that version). Raise it by hand,
+in all lines together, as the README's _Raising a version in a project_ says.
 
-`rust-toolchain.toml` pins an exact Rust release where upstream asks for
-`stable`; keep the pin when an update touches the file. `RUSTUP_TOOLCHAIN` and
-`RUST_IMAGE` in `.gitlab-ci.yml` take the same version, which `ci-scripts`
-checks. The fork's own crate, `fff-service`, keeps its lints in its own
+`rust-toolchain.toml` pins the flow's Rust where upstream asks for `stable`;
+keep the pin when an update touches the file, and move it in the merge request
+that raises the flow's version, whose jobs fail at their first `cargo` until it
+names the new release. `mise.toml` pins the Zig of upstream's workflows and
+`flake.nix`, which the `zig-pin` job checks, and the flow's
+`sakiori-ci-tool-versions` job checks that it is the flow's Zig. When upstream
+moves Zig, its update fails one of the two until a version of the flow carries
+upstream's release: raise the flow's version and change `mise.toml` in the
+update.
+
+The fork's own crate, `fff-service`, keeps its lints in its own
 manifest rather than the workspace's, which upstream's crates inherit.
 
 On a conflict in `Cargo.lock`, take upstream's file, then run
@@ -242,9 +253,12 @@ first version is published with a token:
 - Tags `v*` protected, created by Maintainers, never moved or deleted.
 - Package registry visible to everyone; pipeline variables allowed to no one;
   the group refuses duplicate generic packages.
-- No CI/CD variable named `LINUX_RUNNER` or `GIT_STRATEGY` in the project or
-  group: either would override the workflow rules' choice of runner or Git
-  strategy.
+- Pipelines of forks do not run in this project
+  (`ci_allow_fork_pipelines_to_run_in_parent_project` off, which only the API
+  changes).
+- No CI/CD variable named `LINUX_RUNNER`, `GIT_STRATEGY`, `RUST_IMAGE`,
+  `GO_IMAGE` or `NODE_IMAGE` in the project or group: each would override the
+  flow's choice of runner, Git strategy or job image.
 - `GITLAB_TOKEN`: the group release bot's personal access token (`api`,
   `write_repository`), environment `git-intake`. `COMPUTE_QUOTA_TOKEN`: a
   `read_api` token of a dedicated group Owner, since only Owners see compute
@@ -268,8 +282,8 @@ All Linux runners are unprivileged.
   unprotected.
 - `linux-queue`: the merge queue's pipelines, on slots of their own;
   unprotected.
-- `linux-check`: every other pipeline, forks' included; it holds no
-  credentials other than the compile cache's.
+- `linux-check`: every other pipeline; it holds no credentials other than the
+  compile cache's.
 - `sakiori-oss-macos`: the darwin builds and macOS tests, for pushes and
   hand-started pipelines on `main` and release tags only; set up as _The macOS
   runner_ in git-intake's `RELEASING.md` describes, except for its two-hour
@@ -277,14 +291,16 @@ All Linux runners are unprivileged.
 
 Every job of a Linux runner finds the configuration of kache, the compile
 cache, and a key for its object store (`KACHE_CONFIG`,
-`AWS_SHARED_CREDENTIALS_FILE`). On `linux` the key writes the protected
-bucket; on the unprotected runners it reads the protected bucket and reads and
-writes the merge requests' bucket, so every merge request pipeline, one a
-member runs for a fork included, can add entries that other merge requests
-reuse.
+`AWS_SHARED_CREDENTIALS_FILE`). The group has one store for all its projects;
+which pipelines write it, and what a job that reads it shares with merge
+requests, is the CI flow's README's rule (_What the separation of merge
+requests and releases relies on_). The release builds do not compile through
+it.
 
-A merge request from a fork outside the group finds no runner: a member with
-at least the Developer role reads the change and runs its pipeline here.
+A merge request from a fork outside the group finds no runner, and pipelines
+of forks may not run in this project: a member with at least the Developer
+role reads the change and pushes its commits to a branch here, whose merge
+request runs the pipeline.
 
 ## Downstream changes
 

@@ -22,7 +22,6 @@ GLIBC_FLOOR=2.28
 
 target=${1:?usage: build-release.sh <target>}
 [[ "$target" == *-apple-darwin ]] || command -v readelf > /dev/null || fail "readelf is missing; the checks of the built files need it"
-: "${RUSTUP_TOOLCHAIN:?RUSTUP_TOOLCHAIN names the toolchain}"
 version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' crates/fff-mcp/Cargo.toml)
 [[ -n "$version" ]] || { echo "cannot read the version from crates/fff-mcp/Cargo.toml" >&2; exit 1; }
 
@@ -68,7 +67,7 @@ esac
 
 # Build paths of the job stay out of the binaries' panic locations.
 remap="--remap-path-prefix=$PWD=fff --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo"
-rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$target"
+rustup target add "$target"
 
 # Builds the packages named after the flags into the target directory and sets build_id to the
 # build identity fff-service's build script computed for them. Called outside $(...), so every
