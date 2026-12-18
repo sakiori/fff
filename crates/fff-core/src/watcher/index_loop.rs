@@ -343,6 +343,8 @@ impl IndexLoop {
             Scan::Walking(walking) => {
                 let repo = repository.at(walking.git.as_ref());
                 walking.recorded.add(intake(shared, &events, repo));
+                #[cfg(test)]
+                crate::scan::tests::held(&base_path, walking.recorded.entry_paths());
                 false
             }
             _ => {
@@ -592,6 +594,8 @@ impl IndexLoop {
             }
             BackgroundWatcher::dir_hook(watcher)
         });
+        #[cfg(test)]
+        let dir_hook = crate::scan::tests::reaching(&state.base_path, dir_hook);
         ScanJob {
             id: walking.id,
             shared_picker: shared.clone(),

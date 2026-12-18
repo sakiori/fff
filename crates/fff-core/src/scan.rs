@@ -542,6 +542,43 @@ pub(crate) mod tests {
             .collect()
     }
 
+    static HELD: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+    // Keeps what the changed-path set of a walking scan of `root` held after each batch. A test
+    // waits on it for the watcher's report; the set a scan recorded is judged by `recorded_paths`.
+    pub(crate) fn held(root: &Path, paths: Vec<PathBuf>) {
+        let mut held = HELD.lock().unwrap();
+        held.extend(paths.into_iter().map(|path| (root.to_path_buf(), path)));
+    }
+
+    fn has_held(root: &Path, mut wanted: impl FnMut(&Path) -> bool) -> bool {
+        (HELD.lock().unwrap().iter()).any(|(at, path)| at == root && wanted(path))
+    }
+
+    static PROBES: Mutex<Vec<(PathBuf, DirHook)>> = Mutex::new(Vec::new());
+
+    // `probe` runs for each directory a walk of `root` reaches, once the watcher's own hook has
+    // run for it and before the walk reads it.
+    fn on_each_directory(root: &Path, probe: impl Fn(&Path) + Send + Sync + 'static) {
+        let probe: DirHook = Arc::new(probe);
+        PROBES.lock().unwrap().push((root.to_path_buf(), probe));
+    }
+
+    // The hook of a walk of `root`, followed by the test's probe where it set one.
+    pub(crate) fn reaching(root: &Path, hook: Option<DirHook>) -> Option<DirHook> {
+        let probes = PROBES.lock().unwrap();
+        let Some((_, probe)) = probes.iter().find(|(at, _)| at == root) else {
+            return hook;
+        };
+        let probe = Arc::clone(probe);
+        Some(Arc::new(move |dir: &Path| {
+            if let Some(hook) = &hook {
+                hook(dir);
+            }
+            probe(dir);
+        }))
+    }
+
     // Records the thread that committed a scan of `base_path`.
     pub(crate) fn committed(base_path: &Path) {
         let thread = std::thread::current().name().map(str::to_owned);
@@ -659,6 +696,28 @@ pub(crate) mod tests {
         )
         .unwrap();
         frecency
+    }
+
+    // The interval of an index whose test looks for a full rescan that was put off: short, so
+    // that one runs while the test looks.
+    const SHORT_INTERVAL: Duration = Duration::from_millis(500);
+
+    // After the `walks` full scans a test expects of `root`, none follows: for an interval none
+    // is pending and none starts. One put off earlier is pending or has started by now.
+    fn no_full_scan_follows(shared: &SharedFilePicker, root: &Path, walks: usize) {
+        let mut due = None;
+        let followed = poll_for(SHORT_INTERVAL, || {
+            due = shared.next_rescan_due();
+            due.is_some() || times_reached(root, Stage::Walking) > walks
+        });
+        let started = times_reached(root, Stage::Walking);
+        assert!(
+            !followed,
+            "{started} full scans started, {walks} expected; a pending one is due: {}",
+            due.is_some()
+        );
+        settle(shared, root);
+        assert_eq!(times_reached(root, Stage::Walked), walks);
     }
 
     fn stop_watcher(shared: &SharedFilePicker) {
@@ -1008,8 +1067,9 @@ pub(crate) mod tests {
         assert_eq!(live_files(&shared), ["kept.rs", "reported.rs"]);
     }
 
-    // A build writes into an ignored directory and an editor saves sources while a walk runs,
-    // more paths than one batch takes: no second full scan follows, and no ignored path counts.
+    // A build writes into an ignored directory and an editor saves sources while a scan is under
+    // way, more paths than one batch takes: no second full scan follows, at once or put off, the
+    // scan's set never widens to the whole tree, and no ignored path counts.
     fn steady_writes_during_a_long_walk(rescan: bool) {
         let (_tmp, root) = canonical_tempdir();
         git_init(&root);
@@ -1017,16 +1077,19 @@ pub(crate) mod tests {
         std::fs::create_dir_all(root.join("build")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/kept.rs"), "fn kept() {}\n").unwrap();
-        let writes = root.clone();
+        let (tree, src) = (root.clone(), root.join("src"));
         let (wrote, written) = std::sync::mpsc::channel();
-        let busy_walk = move || {
+        let write_and_wait = move || {
             for round in 0..14 {
                 for i in 0..400 {
-                    let _ = std::fs::write(writes.join(format!("build/o{round}_{i}.o")), "x");
+                    let _ = std::fs::write(tree.join(format!("build/o{round}_{i}.o")), "x");
                 }
-                let _ = std::fs::write(writes.join(format!("src/s{round}.rs")), "fn s() {}\n");
+                let _ = std::fs::write(tree.join(format!("src/s{round}.rs")), "fn s() {}\n");
                 std::thread::sleep(Duration::from_millis(60));
             }
+            // The scan stays where this hook holds it, a rescan before its walk and a first scan
+            // with its tree read, until its set holds a save, however late the watcher reports.
+            poll(|| has_held(&tree, |path| path.starts_with(&src)));
             let _ = wrote.send(());
         };
         // The writes are the test's own and slow down with the machine's disk load: the product's
@@ -1035,23 +1098,25 @@ pub(crate) mod tests {
             let limit = Duration::from_secs(300);
             written
                 .recv_timeout(limit)
-                .expect("the walk never reached its hook, or the test's writes did not end");
+                .expect("the scan never reached its hook, or the test's writes did not end");
         };
 
         let shared = SharedFilePicker::default();
         if rescan {
-            let frecency = start(&shared, &root, false);
+            let frecency = start_with_interval(&shared, &root, false, Some(SHORT_INTERVAL));
             assert!(shared.wait_for_watcher(Duration::from_secs(20)));
             settle(&shared, &root);
-            on(&root, Stage::Walking, busy_walk);
+            on(&root, Stage::Walking, write_and_wait);
             shared.trigger_full_rescan_async(&frecency).unwrap();
             after_the_writes();
             eventually("the rescan walks", || {
                 times_reached(&root, Stage::Walked) == 2
             });
         } else {
-            on(&root, Stage::Walking, busy_walk);
-            start(&shared, &root, false);
+            // A first walk's watcher hears of a directory once the walk reached it: the writes
+            // come when the tree is read, before the scan is published.
+            on(&root, Stage::Walked, write_and_wait);
+            start_with_interval(&shared, &root, false, Some(SHORT_INTERVAL));
             after_the_writes();
             assert!(shared.wait_for_watcher(Duration::from_secs(20)));
         }
@@ -1062,16 +1127,20 @@ pub(crate) mod tests {
         });
         let built = (std::fs::read_dir(root.join("build")).unwrap()).count();
         assert!(built > MAX_BATCH_PATHS, "only {built} files built");
-        assert_eq!(times_reached(&root, Stage::Walked), 1 + usize::from(rescan));
+        no_full_scan_follows(&shared, &root, 1 + usize::from(rescan));
         let stats = shared.rescan_stats();
         assert_eq!(stats.watcher_triggered(), 0, "{stats}");
         assert_eq!(live_files_under(&shared, "build"), 0);
+        // The set as the scan published it: a save is in it, the whole tree is not.
         let recorded = recorded_paths(&root);
+        let src = root.join("src");
         assert!(
-            recorded
-                .iter()
-                .any(|path| path.starts_with(root.join("src"))),
+            recorded.iter().any(|path| path.starts_with(&src)),
             "{recorded:?}"
+        );
+        assert!(
+            !recorded.contains(&root),
+            "the set widened to the whole tree: {recorded:?}"
         );
         // The ignored directory itself is for the reconcile to judge; nothing below it counts.
         let build = root.join("build");
@@ -1089,6 +1158,100 @@ pub(crate) mod tests {
     #[test]
     fn steady_writes_during_a_long_rescan_end_without_another_full_scan() {
         steady_writes_during_a_long_walk(true);
+    }
+
+    // A save into a directory the first walk has not read yet: the walk reads the file, the
+    // watcher's report of it joins the scan's set, and the index holds it once.
+    #[test]
+    fn a_save_before_the_first_walk_reads_its_directory_is_indexed_once() {
+        let (_tmp, root) = canonical_tempdir();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/kept.rs"), "fn kept() {}\n").unwrap();
+        let shared = SharedFilePicker::default();
+        let (watcher_side, tree) = (shared.clone(), root.clone());
+        on(&root, Stage::Walking, move || {
+            let saved = [tree.join("src/saved.rs"), tree.join("src/new/saved.rs")];
+            let _ = std::fs::create_dir(tree.join("src/new"));
+            for path in &saved {
+                let _ = std::fs::write(path, "fn saved() {}\n");
+            }
+            // Whether and when a watcher reports them is its backend's: they are reported here.
+            deliver(&watcher_side, created(saved));
+        });
+        start_with_interval(&shared, &root, false, Some(SHORT_INTERVAL));
+        assert!(shared.wait_for_watcher(Duration::from_secs(20)));
+        settle(&shared, &root);
+        let all = ["src/kept.rs", "src/new/saved.rs", "src/saved.rs"];
+        assert_eq!(live_files(&shared), all);
+        let recorded = recorded_paths(&root);
+        assert!(
+            recorded.contains(&root.join("src/saved.rs")),
+            "{recorded:?}"
+        );
+        assert!(!recorded.contains(&root), "{recorded:?}");
+        no_full_scan_follows(&shared, &root, 1);
+        assert_eq!(shared.rescan_stats().total, 0);
+        assert_eq!(live_files(&shared), all);
+    }
+
+    // A watcher that follows each directory by itself follows it before the walk reads it: a file
+    // created in between is read by the walk and reported by the watcher. Were a directory followed
+    // after it is read, a file created between the two would be neither.
+    #[test]
+    fn a_first_walk_reads_no_directory_before_the_watcher_follows_it() {
+        let (_tmp, root) = canonical_tempdir();
+        crate::watch::watch_per_directory_for(&root);
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::write(root.join("src/kept.rs"), "fn kept() {}\n").unwrap();
+        std::fs::write(root.join("src/deep/kept.rs"), "fn kept() {}\n").unwrap();
+        on_each_directory(&root, |dir| {
+            let _ = std::fs::write(dir.join("created.rs"), "fn created() {}\n");
+        });
+        let created = [
+            root.join("src/created.rs"),
+            root.join("src/deep/created.rs"),
+        ];
+        // The scan is held with its tree read until the watcher has reported both files.
+        let (tree, reported) = (root.clone(), created.clone());
+        let (reported_all, waited) = std::sync::mpsc::channel();
+        on(&root, Stage::Walked, move || {
+            poll(|| (reported.iter()).all(|file| has_held(&tree, |path| path == file)));
+            let _ = reported_all.send(());
+        });
+        // What the walk read by itself: the index as the scan commits it, before the changes the
+        // scan recorded are checked on top of it.
+        let shared = SharedFilePicker::default();
+        let walked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (observed, read) = (shared.clone(), Arc::clone(&walked));
+        on(&root, Stage::Rechecking, move || {
+            *read.lock().unwrap() = live_files(&observed);
+        });
+        start_with_interval(&shared, &root, false, Some(SHORT_INTERVAL));
+        waited
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the walk never ended");
+        assert!(shared.wait_for_watcher(Duration::from_secs(20)));
+        settle(&shared, &root);
+        let all = [
+            "src/created.rs",
+            "src/deep/created.rs",
+            "src/deep/kept.rs",
+            "src/kept.rs",
+        ];
+        assert_eq!(
+            *walked.lock().unwrap(),
+            all,
+            "the walk read a directory before the watcher's hook ran for it"
+        );
+        let recorded = recorded_paths(&root);
+        for file in &created {
+            assert!(
+                recorded.contains(file),
+                "the watcher never reported {file:?}, created once its directory's hook had run: {recorded:?}"
+            );
+        }
+        assert_eq!(live_files(&shared), all);
+        no_full_scan_follows(&shared, &root, 1);
     }
 
     #[test]
