@@ -2,10 +2,12 @@
 # README describes the components included below and the project settings they rely on. CUSTOM.md
 # describes the release process and this project's settings.
 #
-# - Merge request: fmt, clippy, lint-mcp, fff-service, cargo-deny, cargo-deny-advisories (allowed
-#   to fail), ci-scripts, zig-pin, native-tests, node-tests and node-contract on Linux, mr-title
-#   when the merge request lands squashed, check-build-linux, the Linux release builds, when a
-#   change can affect the build, and the flow's sakiori-ci-tool-versions.
+# - Merge request: the flow's Rust checks (fmt, clippy, test, msrv, deny, advisories, shear,
+#   package and rust-standard) and the fork's (clippy-zlob, fff-service), ci-scripts, zig-pin,
+#   native-tests, node-tests and node-contract on Linux, mr-title when the merge request lands
+#   squashed, check-build-linux, the Linux release builds, when a change can affect the build, and
+#   the flow's sakiori-ci-tool-versions. The Rust checks also run in pipelines started by hand, and
+#   the flow's advisories in the schedule's.
 # - Push to main: macos-tests, the native suite on the macOS runner.
 # - Schedule on main: git-intake-sync takes upstream through a merge request, and release-tag
 #   checks the tip's contract and cuts the next v<x.y.z> on it when its commits ask for one, once
@@ -31,11 +33,12 @@
 # jobs that need it and the list's Rust, Zig and Node.js on macOS. This file pins only the macOS
 # virtual machine image, and the jobs install no system package.
 #
-# The merge request jobs that compile Rust on Linux share compiled crates through kache (.kache),
-# the compile cache the runners provide; the runner's cache keeps downloads only.
+# The check jobs that compile Rust on Linux, in merge requests and, for the flow's Rust checks, in
+# rehearsals too, share compiled crates through kache (.kache), the compile cache the runners
+# provide; the runner's cache keeps downloads only. No job that builds a release uses it.
 
 include:
-  - component: gitlab.com/sakiori-oss/ci/pipeline@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.12.0
     inputs:
       skip:
         # Merge request pipelines, release tags and the default branch's pushes, schedules and
@@ -46,10 +49,16 @@ include:
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE !~ /^(push|schedule|web|api)$/
           when: never
-  - component: gitlab.com/sakiori-oss/ci/rust@0.5.1
-  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.5.1
-  - component: gitlab.com/sakiori-oss/ci/tools@0.5.1
-  - component: gitlab.com/sakiori-oss/ci/upstream-sync@0.5.1
+  - component: gitlab.com/sakiori-oss/ci/rust@0.12.0
+  # The checks every Rust project of the group runs, on the whole workspace and by the commands of
+  # .mise/tasks/sakiori-ci-rust.toml, the flow's copy. The root Cargo.toml lets advisories fail
+  # without blocking, as Cargo.lock is upstream's (CUSTOM.md, Dependency checks).
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.12.0
+    inputs:
+      stage: check
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.12.0
+  - component: gitlab.com/sakiori-oss/ci/tools@0.12.0
+  - component: gitlab.com/sakiori-oss/ci/upstream-sync@0.12.0
     inputs:
       stage: check
       rules:
@@ -89,48 +98,22 @@ variables:
     - .zlob
     - .kache
 
-fmt:
-  extends: .check
-  cache: []
+# The fork's own Rust checks, as mise tasks of mise.toml, so that `git intake verify` and a machine
+# run what these jobs run. `.rust-check` gives them the image, stage, rules and mise settings of
+# the flow's Rust checks.
+clippy-zlob:
+  extends:
+    - .rust-check
+    - .kache
   script:
-    - cargo fmt --all -- --check
+    - mise run clippy-zlob
 
-clippy:
-  extends: .check-rust
-  script:
-    - cargo clippy --no-default-features --features zlob -- -D warnings
-
-lint-mcp:
-  extends: .check-rust
-  script:
-    - make lint-mcp
-
-# The checks of the fork's own crate beyond lint-mcp, which lints it, and test-rust and
-# test-mcp, which test it: unused dependencies, and clippy on Windows, whose code no other job
-# compiles. Neither needs Zig, libclang or C code.
 fff-service:
   extends:
-    - .check
+    - .rust-check
     - .kache
-  before_script:
-    - rustup target add x86_64-pc-windows-msvc
   script:
-    - cargo shear --locked -p fff-service
-    - cargo clippy -p fff-service --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
-
-# Dependencies as deny.toml configures them. Licences, bans and sources change only with a
-# change here and block it; an advisory or yank can be published at any time, so it shows as a
-# warning instead of stopping merge requests, the merge queue and upstream updates (CUSTOM.md).
-cargo-deny:
-  extends: .check
-  script:
-    - cargo deny --locked check bans licenses sources
-
-cargo-deny-advisories:
-  extends: .check
-  allow_failure: true
-  script:
-    - cargo deny --locked check advisories
+    - mise run fff-service
 
 # The scripts are checked by the flow's ci-scripts, in this project's stage.
 ci-scripts:

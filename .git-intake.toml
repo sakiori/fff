@@ -2,10 +2,22 @@ integration = "main"
 publish = { remote = "origin", via = "merge-request", queue = "sakiori-merge" }
 install = "cargo fetch --locked"
 checks = [
-  { name = "fmt", run = "cargo fmt --all -- --check" },
-  { name = "clippy", run = "cargo clippy --no-default-features --features zlob -- -D warnings" },
-  { name = "lint-mcp", run = "make lint-mcp" },
-  # Watchers poll in tests, so results do not depend on OS event delivery. The
+  # The shared CI flow's Rust checks, by the mise tasks its jobs run, then the fork's own two. Every
+  # task of rust:check but rust:test, named one by one: rust:test runs the suite with the native
+  # watchers, and some of its tests are unreliable on macOS (CUSTOM.md, Upstream updates, names
+  # them). A task the flow adds to rust:check is added here by hand; once those tests are reliable,
+  # `mise run rust:check` replaces the list. As in the pipeline, an advisory does not fail
+  # rust:advisories (CUSTOM.md, Dependency checks). The tasks need the tools of mise.toml.
+  { name = "rust-fmt", run = "mise run rust:fmt" },
+  { name = "rust-clippy", run = "mise run rust:clippy" },
+  { name = "rust-msrv", run = "mise run rust:msrv" },
+  { name = "rust-deny", run = "mise run rust:deny" },
+  { name = "rust-advisories", run = "mise run rust:advisories" },
+  { name = "rust-shear", run = "mise run rust:shear" },
+  { name = "rust-package", run = "mise run rust:package" },
+  { name = "clippy-zlob", run = "mise run clippy-zlob" },
+  { name = "fff-service", run = "mise run fff-service" },
+  # In test-rust and test-mcp, watchers poll, so results do not depend on OS event delivery. The
   # three skipped fs_delete_handler_test tests build notify's native watcher
   # themselves and test OS and notify delivery, not fff code. The two skipped
   # watch_subscription_test rename tests assert native rename pairing, which a

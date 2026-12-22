@@ -1,0 +1,6 @@
+# The settings of the shared CI flow's Rust standard, for the pipeline and a machine alike. A test
+# still running after five minutes fails instead of holding the pipeline until its job's limit, and
+# every test runs whatever fails before it, so one run names every failure.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+fail-fast = false

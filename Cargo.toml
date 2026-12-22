@@ -75,3 +75,12 @@ inherits = "release"
 debug = "full"
 strip = false
 lto = "thin"
+
+# Builds and tests carry no debug information (the shared CI flow's Rust standard).
+[profile.dev]
+debug = false
+
+# Cargo.lock is upstream's: a new advisory may fail the shared CI flow's advisories check without
+# blocking a pipeline, a machine's rust:check or git intake verify (CUSTOM.md, Dependency checks).
+[workspace.metadata.sakiori-ci]
+advisories-may-fail = true

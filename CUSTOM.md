@@ -61,8 +61,67 @@ The pipeline runs on the shared CI flow of
 `include` line of `.gitlab-ci.yml` names; its README says what each component
 does and what it relies on. That version pins the job images and every tool
 the jobs run, Rust, Zig and Node.js among them, through the flow's list of tool
-versions (`mise.toml` of `sakiori-oss/ci` at that version). Raise it by hand,
-in all lines together, as the README's _Raising a version in a project_ says.
+versions (`mise.toml` of `sakiori-oss/ci` at that version). Renovate opens
+the merge request that raises it, in all lines together, and changes nothing
+else: on its branch, someone writes the copy of the flow's tasks again with
+`bin/rust-standard write <workspace>`, run in a clone of `sakiori-oss/ci` at the
+new version, and brings the tool versions of `mise.toml` and the Rust of
+`rust-toolchain.toml` to it. `docs/upgrading.md` there says what else a given
+version asks.
+
+The workspace follows the flow's Rust standard, which the `rust-standard` job
+checks: `.mise/tasks/sakiori-ci-rust.toml` is the flow's copy of its tasks, and
+`.config/nextest.toml` holds its nextest settings. The `msrv` job builds the
+workspace with the `rust-version` of `fff-service`, the only crate that names
+one, so upstream's manifests stay as they are; when an update needs a newer
+Rust, raise it there.
+
+The standard changes upstream's files in these places; keep them when an update
+touches the files:
+
+- The root `Cargo.toml` turns debug information off in `[profile.dev]`, which
+  the standard requires, so a debugger and a backtrace show no source lines;
+  `CARGO_PROFILE_DEV_DEBUG=true` before a command brings them back for that
+  run. The table `[workspace.metadata.sakiori-ci]` after it belongs to
+  [Dependency checks](#dependency-checks).
+- `crates/fff-core/build.rs` turns rescan accounting on in builds with debug
+  assertions, where upstream asks for debug information, which the standard
+  turns off. A build of the `prof` profile has debug assertions off, so it
+  carries the accounting only with `--features rescan-stats`.
+- In `crates/fff-core/src/rescan_stats.rs`, the fork's
+  `include_the_watcher_s` is compiled only with the accounting
+  (`#[cfg(rescan_stats)]`), like its one caller, so a build without the
+  accounting finds no dead code.
+- `crates/fff-mcp/Cargo.toml` no longer depends on `rayon`, which `shear`
+  requires: upstream uses it in `file_search.rs` and `server.rs`, which the
+  fork removed. When an update brings a new use of it, the dependency returns
+  with it.
+
+The flow's `fmt`, `clippy`, `test`, `msrv`, `deny`, `advisories`, `shear` and
+`package` run on the whole workspace with its default features. The fork's own
+Rust checks beside them, `clippy-zlob` (upstream's Clippy, with zlob) and
+`fff-service` (Clippy for Windows), are tasks of `mise.toml`. Each job runs
+its mise task; `mise run rust:check` runs the flow's on a machine. They need
+rustup and the tools of `mise.toml` (`mise install`); `rust:msrv` downloads the
+Rust release that `rust-version` names, and `fff-service` the Windows target.
+The flow's `test` and the fork's `native-tests` and `macos-tests` test with the
+OS file watchers, the last two with zlob.
+
+`git intake verify` runs every task of `rust:check` but `rust:test`, then the
+fork's two, then the tests with polling watchers (`make test-rust` and `make
+test-mcp`). `.git-intake.toml` names the tasks in a list written by hand: a task
+the flow adds to `rust:check` has to be added to it. `rust:test` stays out
+because it uses the OS file watchers, with which these tests fail now and then
+on macOS and would fail an update for no reason of its own:
+
+- `renaming_out_of_a_watched_subtree_still_notifies`
+- `renaming_into_a_watched_subtree_still_notifies`
+- `a_linked_worktree_hears_its_refs_with_the_native_watcher`
+- `listeners_hear_once_of_each_repository_after_a_rebuild_per_directory`
+
+The pipeline runs the suite with those watchers on Linux in merge requests and
+on macOS for `main` and releases. Once the four are reliable, `mise run
+rust:check` replaces the list.
 
 `rust-toolchain.toml` pins the flow's Rust where upstream asks for `stable`;
 keep the pin when an update touches the file, and move it in the merge request
@@ -78,17 +137,26 @@ The fork's own crate, `fff-service`, keeps its lints in its own
 manifest rather than the workspace's, which upstream's crates inherit.
 
 On a conflict in `Cargo.lock`, take upstream's file, then run
-`cargo update -p <crate>` for each crate the `cargo-deny-advisories` job names
+`cargo update -p <crate>` for each crate the `deny` or `advisories` job names
 and commit the result with the update.
 
 ### Dependency checks
 
-`deny.toml` checks every dependency. The `cargo-deny` job, for licences, bans
-and sources, blocks a merge request: only a change of the dependencies or of
-`deny.toml` fails it. The `cargo-deny-advisories` job may fail without
-blocking, because a new advisory or a yanked release can turn any pipeline
-orange, the merge queue's and the upstream update's included, without a change
-of its own. When it turns orange, a Maintainer reads the advisory and lands a
+`deny.toml` checks every dependency in two of the flow's jobs. `deny`, for
+licences, bans and sources, blocks: only a change of the dependencies or of
+`deny.toml` fails it. `advisories`, for RustSec advisories and yanked
+releases, runs in merge requests, rehearsals and the daily schedule and may
+fail without blocking, because `Cargo.lock` is upstream's and a new advisory can
+turn any pipeline orange, the merge queue's and the upstream update's included,
+without a change of its own. `advisories-may-fail` in
+`[workspace.metadata.sakiori-ci]` at the end of the root `Cargo.toml` says so,
+and the flow's task `rust:advisories` reads it, so a machine treats an advisory
+as the pipeline does: `mise run rust:check` and `git intake verify` print what
+was found, say that the failure is allowed, and go on to the next checks. A
+yanked version that a `Cargo.toml` requires exactly counts as an advisory; an
+index or advisory database that cannot be read still fails the check.
+
+When `advisories` turns orange, a Maintainer reads the advisory and lands a
 merge request that either updates the crate (`cargo update -p <crate>`) or,
 when no fixed release can be used, adds the advisory to `ignore` with a reason
 a reader can check.

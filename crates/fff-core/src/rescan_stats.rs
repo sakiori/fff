@@ -78,6 +78,7 @@ impl RescanReasons {
     }
 
     // Whether the watcher asked, not only a program.
+    #[cfg(rescan_stats)]
     pub(crate) fn include_the_watcher_s(self) -> bool {
         self.iter().any(|reason| reason != RescanReason::Explicit)
     }

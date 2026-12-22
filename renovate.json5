@@ -1,0 +1,32 @@
+// Renovate moves one thing here: the version of the shared CI flow (sakiori-oss/ci) that
+// .gitlab-ci.yml pins in every include line, all lines together. Upstream's dependencies come with
+// its updates. CUSTOM.md, Upstream updates, says what else a raise of the flow changes.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  enabledManagers: ["gitlabci"],
+  includePaths: [".gitlab-ci.yml"],
+  dependencyDashboard: false,
+  // The project merges by fast-forward; the bot rebases a merge request only when it conflicts.
+  rebaseWhen: "conflicted",
+  // A merge request lands as one squashed commit whose title git intake reads: `ci` asks for no
+  // release (CUSTOM.md, Releases).
+  semanticCommits: "enabled",
+  semanticCommitType: "ci",
+  semanticCommitScope: null,
+  packageRules: [
+    {
+      // Nothing else the file names moves.
+      matchManagers: ["gitlabci"],
+      enabled: false,
+    },
+    {
+      // The components of the flow, one version for all of them.
+      matchManagers: ["gitlabci"],
+      matchDepTypes: ["repository"],
+      matchDatasources: ["gitlab-tags"],
+      matchDepNames: ["sakiori-oss/ci"],
+      enabled: true,
+      groupName: "sakiori-oss/ci",
+    },
+  ],
+}

@@ -2,6 +2,7 @@
 name = "fff-service"
 version = "0.11.0"
 edition = "2024"
+rust-version = "1.100"
 description = "Client, protocol and namespace of the shared fff service"
 license = "MIT"
 

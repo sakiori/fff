@@ -6,7 +6,7 @@ fn main() {
     // Full-rescan accounting. Debug builds get it for free; a release build has
     // to opt in with `--features rescan-stats` (what the rescan_probe needs).
     println!("cargo::rustc-check-cfg=cfg(rescan_stats)");
-    if std::env::var("DEBUG").is_ok_and(|debug| debug != "false")
+    if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some()
         || std::env::var("CARGO_FEATURE_RESCAN_STATS").is_ok()
     {
         println!("cargo::rustc-cfg=rescan_stats");

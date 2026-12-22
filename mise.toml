@@ -2,3 +2,26 @@
 # setup-zig workflow steps and flake.nix use.
 [tools]
 zig = "0.17.1"
+# The tools of the shared Rust checks (mise run rust:check), at the versions of the shared CI
+# flow's list at the version .gitlab-ci.yml pins. The Rust version is in rust-toolchain.toml.
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.154"
+cargo-deny = "0.22.3"
+"github:Boshen/cargo-shear" = "1.14.1"
+# rust:msrv reads the workspace's rust-version with it.
+jq = "1.8.2"
+
+# The tasks rust:fmt ... rust:package, and rust:check, which runs them all, are in
+# .mise/tasks/sakiori-ci-rust.toml, a copy of the flow's file that is not edited here. The tasks
+# below are the fork's own checks beside them; each is a job of the same name in .gitlab-ci.yml.
+
+[tasks.clippy-zlob]
+description = "Lint with upstream's Clippy: the zlob walker, which the default features leave out"
+run = "cargo clippy --no-default-features --features zlob -- -D warnings"
+
+# fff-service's Windows code, which no other check compiles. It needs no Zig, libclang or C code.
+[tasks.fff-service]
+description = "Lint fff-service for Windows with Clippy, warnings as errors"
+run = [
+  "rustup target add x86_64-pc-windows-msvc",
+  "cargo clippy -p fff-service --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings",
+]

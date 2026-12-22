@@ -2244,6 +2244,12 @@ pub(crate) mod tests {
         let _refs = shared.subscribe_ref_changes(&root, move |work_tree| {
             sink.lock().unwrap().push(work_tree.components().collect());
         });
+        // The watcher reports a file written now, so the setup's git writes were delivered before
+        // the count begins, though FSEvents may deliver them well after the watcher is ready.
+        std::fs::write(root.join("marker.rs"), "fn marker() {}\n").unwrap();
+        eventually("the watcher reports the marker", || {
+            live_files(&shared).iter().any(|file| file == "marker.rs")
+        });
         std::thread::sleep(Duration::from_millis(800));
         shared.watch_registry().wait_for_dispatch();
         heard.lock().unwrap().clear();

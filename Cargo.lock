@@ -821,7 +821,6 @@ dependencies = [
  "libc",
  "mimalloc",
  "parking_lot",
- "rayon",
  "regex",
  "rmcp",
  "rustix",

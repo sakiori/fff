@@ -87,7 +87,7 @@ test-setup:
 		git clone --depth 1 https://github.com/echasnovski/mini.nvim $(MINI_DIR); \
 	fi
 
-.PHONY: build-mcp test-mcp lint-mcp
+.PHONY: build-mcp test-mcp
 # Extra test harness arguments for test-mcp and test-rust, e.g. TEST_ARGS="--exact --skip name".
 TEST_ARGS ?=
 build-mcp:
@@ -95,9 +95,6 @@ build-mcp:
 
 test-mcp:
 	cargo test -p fff-mcp -p fff-service -p fff-search -- $(TEST_ARGS)
-
-lint-mcp:
-	cargo clippy -p fff-mcp -p fff-service -p fff-search --all-targets --locked -- -D warnings
 
 test-rust:
 	cargo test --workspace --no-default-features --features zlob --exclude fff-nvim --exclude fff-python -- $(TEST_ARGS)
