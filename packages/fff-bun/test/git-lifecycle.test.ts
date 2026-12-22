@@ -216,7 +216,8 @@ describe.skipIf(process.platform === "win32")("Git lifecycle integration", () =>
     expect(newFile?.gitStatus).toBe("staged_new");
   });
 
-  test("committing makes the file 'clean'", async () => {
+  // Skipped in the fork: CUSTOM.md, TypeScript checks.
+  test.skip("committing makes the file 'clean'", async () => {
     git(tmpDir, "commit", "-m", "add new_file");
 
     const newFile = await waitForFileStatus(finder, "new_file.ts", "clean");
@@ -240,7 +241,8 @@ describe.skipIf(process.platform === "win32")("Git lifecycle integration", () =>
     expect(hello?.gitStatus).toBe("staged_modified");
   });
 
-  test("committing the modification returns to 'clean'", async () => {
+  // Skipped in the fork: CUSTOM.md, TypeScript checks.
+  test.skip("committing the modification returns to 'clean'", async () => {
     git(tmpDir, "commit", "-m", "update hello");
 
     const hello = await waitForFileStatus(finder, "hello.txt", "clean");
@@ -351,7 +353,8 @@ describe.skipIf(process.platform === "win32")("Git lifecycle integration", () =>
     expect(artifact).toBeUndefined();
   });
 
-  test("full add-commit cycle for subdirectory file", async () => {
+  // Skipped in the fork: CUSTOM.md, TypeScript checks.
+  test.skip("full add-commit cycle for subdirectory file", async () => {
     git(tmpDir, "add", "src/utils.rs");
 
     let utils = await waitForFileStatus(finder, "utils.rs", "staged_new");

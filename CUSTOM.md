@@ -56,12 +56,17 @@ git intake verify     # optional: the install and checks of .git-intake.toml
 git intake finish     # pushes the update to its merge request
 ```
 
+An update whose pipeline fails, on a test of upstream's too, does not land until
+someone pushes a fix to `git-intake/update`, or a change that leaves the test
+out and says why.
+
 The pipeline runs on the shared CI flow of
 [sakiori-oss/ci](https://gitlab.com/sakiori-oss/ci), at the version every
 `include` line of `.gitlab-ci.yml` names; its README says what each component
 does and what it relies on. That version pins the job images and every tool
-the jobs run, Rust, Zig and Node.js among them, through the flow's list of tool
-versions (`mise.toml` of `sakiori-oss/ci` at that version). The group's Renovate
+the jobs run but bun ([TypeScript checks](#typescript-checks)), Rust, Zig and
+Node.js among them, through the flow's list of tool versions (`mise.toml` of
+`sakiori-oss/ci` at that version). The group's Renovate
 bot opens the merge request that raises it, in all lines together, by the rules
 of the project that runs it, and moves nothing else. The merge request brings
 the copy of the flow's tasks, the tool versions of `mise.toml` and the Rust of
@@ -108,8 +113,8 @@ The flow's `test` and the fork's `native-tests` and `macos-tests` test with the
 OS file watchers, the last two with zlob.
 
 `git intake verify` runs every task of `rust:check` but `rust:test`, then the
-fork's two, then the tests with polling watchers (`make test-rust` and `make
-test-mcp`). `.git-intake.toml` names the tasks in a list written by hand: a task
+fork's two, then [`packages-check`](#typescript-checks), then the tests with
+polling watchers (`make test-rust` and `make test-mcp`). `.git-intake.toml` names the tasks in a list written by hand: a task
 the flow adds to `rust:check` has to be added to it. `rust:test` stays out
 because it uses the OS file watchers, with which these tests fail now and then
 on macOS and would fail an update for no reason of its own:
@@ -160,6 +165,42 @@ When `advisories` turns orange, a Maintainer reads the advisory and lands a
 merge request that either updates the crate (`cargo update -p <crate>`) or,
 when no fixed release can be used, adds the advisory to `ignore` with a reason
 a reader can check.
+
+### TypeScript checks
+
+Two jobs run the checks upstream has for `packages/`:
+
+- `packages-check` runs `.gitlab/scripts/packages-check.sh`, the checks of
+  upstream's `oxc.yml`. oxfmt and oxlint look only at the files that differ from
+  the upstream commit the fork stands on, the `Intake-Target` of the newest sync
+  merge: a file that is upstream's as it came is not the fork's to correct, and
+  one the fork changed has to pass whole. `tsc` checks every package. The script
+  needs the full history and `npm ci --ignore-scripts` in `packages/`, and sees
+  a new file once git tracks it.
+- `node-tests` runs upstream's `make test-bun` and `make test-bun-compile` after
+  the Node package's own tests, with the `libfff_c` the job has built.
+  `.gitlab/scripts/bun` pins the bun the job installs, which neither the flow's
+  list nor Renovate covers: a Maintainer raises it when an update's tests need a
+  newer one, with `npm install --package-lock-only --save-exact --force
+  @oven/bun-linux-x64@<version>` in that directory.
+
+Three tests of `packages/fff-bun/test/git-lifecycle.test.ts` are skipped, those
+that wait for a file to become `clean` after a commit: `committing makes the file
+'clean'`, `committing the modification returns to 'clean'` and `full add-commit
+cycle for subdirectory file`. About one commit in a hundred leaves the file
+`staged_new` until the next change, in upstream's library too: git appends to
+`logs/HEAD`, which the watcher follows, just before it moves the branch's ref,
+which it does not, and a status read between the two stays. Run them again once
+the index reads the status after the ref has moved.
+
+`pi-fff` imports `@ff-labs/fff-node`, upstream's package. Its `tsconfig.json`
+takes that package's types from `packages/fff-node`, where the fork's
+`@sakiori/fff-node` with another API stands, so the script checks `pi-fff` in a
+copy beside upstream's `fff-node` of the same upstream commit.
+
+`binary.ts`, `ffi.ts`, `finder.ts` and `platform.ts` in `packages/fff-node/src/`,
+which upstream has too, are formatted by oxfmt: run `npx oxfmt fff-node` in
+`packages/` after a conflict.
 
 ### Upstream changes to the index
 

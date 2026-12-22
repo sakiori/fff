@@ -59,7 +59,10 @@ const READY_POLL_MS = 50;
 
 /** The error of a method the shared service has no equivalent for. */
 function unavailable<T>(method: string): Result<T> {
-  return err(`FileFinder.${method} is unavailable over the shared service`, ErrorCode.unavailable);
+  return err(
+    `FileFinder.${method} is unavailable over the shared service`,
+    ErrorCode.unavailable,
+  );
 }
 
 /** Where a grep continues: a file offset into the order of the index that returned it. */
@@ -81,7 +84,9 @@ const GREP_MODES = { plain: "PlainText", regex: "Regex", fuzzy: "Fuzzy" } as con
 /** The service's definition modes, indexed by `definitionModeToInt`. */
 const DEFINITION_MODES = ["Off", "Classify", "DefinitionOnly", "UsageOnly"] as const;
 
-function serviceCursor(cursor: GrepCursor | null | undefined): Result<ServiceCursor | null> {
+function serviceCursor(
+  cursor: GrepCursor | null | undefined,
+): Result<ServiceCursor | null> {
   if (!cursor) return { ok: true, value: null };
   const index = (cursor as Partial<IndexedGrepCursor>)._index;
   if (index === undefined) {
@@ -102,7 +107,10 @@ function grepResult(reply: Result<GrepReply>): Result<GrepResult> {
   return { ok: true, value: { ...reply.value, nextCursor } };
 }
 
-function grepOptions(options: GrepOptions & FrecencyOptions, cursor: ServiceCursor | null) {
+function grepOptions(
+  options: GrepOptions & FrecencyOptions,
+  cursor: ServiceCursor | null,
+) {
   const definitionMode = definitionModeToInt(options.classifyDefinitions);
   if (definitionMode === undefined) {
     return err("Invalid classifyDefinitions mode", ErrorCode.invalidRequest);
@@ -138,13 +146,11 @@ class CallQueue {
   private tail: Promise<unknown> = Promise.resolve();
   private lost = { epoch: 0, error: "" };
 
-  run<T>(
-    call: () => Promise<Result<T>>,
-    always = false,
-  ): Promise<Result<T>> {
+  run<T>(call: () => Promise<Result<T>>, always = false): Promise<Result<T>> {
     const epoch = this.lost.epoch;
     const result = this.tail.then(async (): Promise<Result<T>> => {
-      if (!always && this.lost.epoch !== epoch) return err(this.lost.error, ErrorCode.lostService);
+      if (!always && this.lost.epoch !== epoch)
+        return err(this.lost.error, ErrorCode.lostService);
       let outcome: Result<T>;
       try {
         outcome = await call();
@@ -210,7 +216,10 @@ export class FileFinder {
   private readonly calls = new CallQueue();
   private readonly watching: boolean;
   /** The instance's subscriptions by native id, with how to fail one still pending. */
-  private readonly watches = new Map<number, (failure: Result<WatchUnsubscribe>) => void>();
+  private readonly watches = new Map<
+    number,
+    (failure: Result<WatchUnsubscribe>) => void
+  >();
   /** Registrations of the watch callback in flight, which `destroy` lets finish. */
   private readonly registrations = new Set<Promise<unknown>>();
 
@@ -237,7 +246,10 @@ export class FileFinder {
    */
   static async create(options: ServiceInitOptions): Promise<Result<FileFinder>> {
     if (options.historyDbPath) {
-      return err("historyDbPath is unavailable over the shared service", ErrorCode.unavailable);
+      return err(
+        "historyDbPath is unavailable over the shared service",
+        ErrorCode.unavailable,
+      );
     }
     const timeoutMs = options.timeoutMs ?? 0;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0) {
@@ -275,7 +287,10 @@ export class FileFinder {
       return result;
     }
 
-    return { ok: true, value: new FileFinder(result.value, !(options.disableWatch ?? false)) };
+    return {
+      ok: true,
+      value: new FileFinder(result.value, !(options.disableWatch ?? false)),
+    };
   }
 
   /**
@@ -296,7 +311,7 @@ export class FileFinder {
       settle(err("FileFinder instance has been destroyed.", ErrorCode.destroyed));
     }
     this.watches.clear();
-    await Promise.allSettled([...this.registrations]);
+    await Promise.allSettled(this.registrations);
     await this.calls.run(async () => {
       await ffiDestroy(handle);
       return { ok: true, value: undefined };
@@ -318,7 +333,9 @@ export class FileFinder {
   ): Promise<Result<T>> {
     const handle = this.handle;
     if (handle === null) {
-      return Promise.resolve(err("FileFinder instance has been destroyed.", ErrorCode.destroyed));
+      return Promise.resolve(
+        err("FileFinder instance has been destroyed.", ErrorCode.destroyed),
+      );
     }
     return this.calls.run(() => native(handle));
   }
@@ -381,7 +398,10 @@ export class FileFinder {
    * }
    * ```
    */
-  glob(pattern: string, options?: GlobOptions & FrecencyOptions): Promise<Result<SearchResult>> {
+  glob(
+    pattern: string,
+    options?: GlobOptions & FrecencyOptions,
+  ): Promise<Result<SearchResult>> {
     return this.request({ Glob: { pattern, ...page(options) } });
   }
 
@@ -480,7 +500,10 @@ export class FileFinder {
    * }
    * ```
    */
-  async grep(query: string, options?: GrepOptions & FrecencyOptions): Promise<Result<GrepResult>> {
+  async grep(
+    query: string,
+    options?: GrepOptions & FrecencyOptions,
+  ): Promise<Result<GrepResult>> {
     const cursor = serviceCursor(options?.cursor);
     if (!cursor.ok) return cursor;
     const serviceOptions = grepOptions(options ?? {}, cursor.value);
@@ -519,7 +542,9 @@ export class FileFinder {
    * }
    * ```
    */
-  async multiGrep(options: MultiGrepOptions & FrecencyOptions): Promise<Result<GrepResult>> {
+  async multiGrep(
+    options: MultiGrepOptions & FrecencyOptions,
+  ): Promise<Result<GrepResult>> {
     if (!options.patterns || options.patterns.length === 0) {
       return err("patterns array must have at least 1 element", ErrorCode.invalidRequest);
     }
@@ -752,7 +777,9 @@ export class FileFinder {
     }
     const handle = this.handle;
     if (handle === null) {
-      return Promise.resolve(err("FileFinder instance has been destroyed.", ErrorCode.destroyed));
+      return Promise.resolve(
+        err("FileFinder instance has been destroyed.", ErrorCode.destroyed),
+      );
     }
     if (!this.watching) {
       return Promise.resolve(
@@ -834,8 +861,7 @@ export class FileFinder {
    */
   healthCheck(testPath?: string): Promise<Result<HealthCheck>> {
     return this.call(
-      (handle) =>
-        ffiHealthCheck(handle, testPath || "") as Promise<Result<HealthCheck>>,
+      (handle) => ffiHealthCheck(handle, testPath || "") as Promise<Result<HealthCheck>>,
     );
   }
 

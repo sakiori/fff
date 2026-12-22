@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The bun of the pipeline's Linux jobs, which the CI flow's list of tools does not hold",
+  "dependencies": {
+    "@oven/bun-linux-x64": "1.4.5"
+  }
+}

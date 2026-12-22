@@ -30,7 +30,12 @@ import type * as FfiRs from "ffi-rs";
 import type { FieldType, JsExternal } from "ffi-rs";
 import { findNativeFiles, type NativeFiles } from "./binary.js";
 import { ErrorCode, err, nativeErrorCode, type Result } from "./errors.js";
-import { closeNativePool, type NativeReply, type NativeSetup, runNative } from "./native-pool.js";
+import {
+  closeNativePool,
+  type NativeReply,
+  type NativeSetup,
+  runNative,
+} from "./native-pool.js";
 import {
   closeWatchDelivery,
   type DeliverySetup,
@@ -260,7 +265,9 @@ function callIntSync(
   const error = failed ? readCString(struct.error) : null;
   const value = Number(struct.int_value);
   freeWith("fff_free_result", rawPtr);
-  return failed ? err(error || "Unknown error", nativeErrorCode(value)) : { ok: true, value };
+  return failed
+    ? err(error || "Unknown error", nativeErrorCode(value))
+    : { ok: true, value };
 }
 
 /**
@@ -273,7 +280,9 @@ function snakeToCamel(obj: unknown): unknown {
 
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-    const camelKey = key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+    const camelKey = key.replace(/_([a-z])/g, (_, letter: string) =>
+      letter.toUpperCase(),
+    );
     result[camelKey] = snakeToCamel(value);
   }
   return result;
@@ -369,7 +378,10 @@ export async function ffiServiceCall<T>(
   handle: NativeHandle,
   request: unknown,
 ): Promise<Result<T>> {
-  const reply = await runOnWorker<string | null>("call", [handle, JSON.stringify(request)]);
+  const reply = await runOnWorker<string | null>("call", [
+    handle,
+    JSON.stringify(request),
+  ]);
   if (!reply.ok) return reply;
   if (reply.value === null) return err("fff_service_call returned no reply");
   try {
@@ -484,7 +496,11 @@ export function ffiHealthCheckStatic(testPath: string): Result<unknown> {
   if (!library.ok) return library;
   const { DataType } = ffi();
   return healthResult(
-    callStringSync("fff_health_check", [DataType.BigInt, DataType.String], [0n, testPath]),
+    callStringSync(
+      "fff_health_check",
+      [DataType.BigInt, DataType.String],
+      [0n, testPath],
+    ),
   );
 }
 

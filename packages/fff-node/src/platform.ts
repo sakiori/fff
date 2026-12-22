@@ -49,7 +49,8 @@ function detectLinuxLibc(): string {
     return "unknown-linux-musl";
   }
   try {
-    if (readFileSync("/usr/bin/ldd", "utf-8").includes("musl")) return "unknown-linux-musl";
+    if (readFileSync("/usr/bin/ldd", "utf-8").includes("musl"))
+      return "unknown-linux-musl";
   } catch {
     // No ldd script: glibc is the common case.
   }

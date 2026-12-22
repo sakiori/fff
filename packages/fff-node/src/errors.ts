@@ -60,7 +60,10 @@ export function ok<T>(value: T): Result<T> {
 }
 
 /** A failed result with the given text and code. */
-export function err<T = never>(error: string, code: ErrorCode = ErrorCode.failed): Result<T> {
+export function err<T = never>(
+  error: string,
+  code: ErrorCode = ErrorCode.failed,
+): Result<T> {
   return { ok: false, error, code };
 }
 

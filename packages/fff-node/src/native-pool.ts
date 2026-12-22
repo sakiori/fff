@@ -26,7 +26,9 @@ export const NATIVE_POOL_SIZE = 4;
 export type NativeReply<T> = { ok: true; value: T } | Failure;
 
 // A worker's reply, with a failure's `FFF_ERROR_*` kind as `nativeCode`.
-type WorkerReply = { ok: true; value: unknown } | { ok: false; error: string; nativeCode: number };
+type WorkerReply =
+  | { ok: true; value: unknown }
+  | { ok: false; error: string; nativeCode: number };
 
 /** What every worker needs to load the native library. */
 export interface NativeSetup {
@@ -70,7 +72,11 @@ class NativePool {
   /** Stops every worker; calls in flight fail, and later calls start new workers. */
   async close(): Promise<void> {
     for (const job of this.waiting.splice(0)) {
-      job.settle({ ok: false, error: "fff native workers were closed", code: ErrorCode.failed });
+      job.settle({
+        ok: false,
+        error: "fff native workers were closed",
+        code: ErrorCode.failed,
+      });
     }
     await Promise.all(this.slots.map((slot) => slot.worker.terminate()));
   }
@@ -83,7 +89,11 @@ class NativePool {
       slot.job = job;
       slot.worker.ref();
       slot.port.ref();
-      slot.port.postMessage({ id: this.nextId++, operation: job.operation, args: job.args });
+      slot.port.postMessage({
+        id: this.nextId++,
+        operation: job.operation,
+        args: job.args,
+      });
     }
   }
 

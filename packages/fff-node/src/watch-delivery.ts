@@ -145,17 +145,18 @@ function restart(): void {
   const setup = deliverySetup;
   if (!setup || listeners.size === 0) return;
   const handles = new Set([...listeners.values()].map((listener) => listener.handle));
-  void Promise.all([...handles].map((handle) => registerWatchCallback(setup, handle))).then(
-    () => {
-      for (const listener of [...listeners.values()]) {
-        try {
-          listener.lost();
-        } catch {
-          // As above.
-        }
+  void Promise.all(
+    [...handles].map((handle) => registerWatchCallback(setup, handle)),
+  ).then(() => {
+    // A copy: a callback may add or remove listeners.
+    for (const listener of Array.from(listeners.values())) {
+      try {
+        listener.lost();
+      } catch {
+        // As above.
       }
-    },
-  );
+    }
+  });
 }
 
 /**

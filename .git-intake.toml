@@ -17,6 +17,8 @@ checks = [
   { name = "rust-package", run = "mise run rust:package" },
   { name = "clippy-zlob", run = "mise run clippy-zlob" },
   { name = "fff-service", run = "mise run fff-service" },
+  # The job packages-check; it needs Node.js.
+  { name = "packages-check", run = "(cd packages && npm ci --ignore-scripts --no-audit --no-fund) && .gitlab/scripts/packages-check.sh" },
   # In test-rust and test-mcp, watchers poll, so results do not depend on OS event delivery. The
   # three skipped fs_delete_handler_test tests build notify's native watcher
   # themselves and test OS and notify delivery, not fff code. The two skipped

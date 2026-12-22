@@ -187,7 +187,10 @@ function resolveNativeFiles(): Result<NativeFiles> {
   try {
     triple = getTriple();
   } catch (error) {
-    return err(String(error instanceof Error ? error.message : error), ErrorCode.unsupportedPlatform);
+    return err(
+      String(error instanceof Error ? error.message : error),
+      ErrorCode.unsupportedPlatform,
+    );
   }
   const packageName = TRIPLE_TO_NPM_PACKAGE[triple];
   const fromPackage = () => (packageName ? resolveFromNpmPackage(packageName) : null);

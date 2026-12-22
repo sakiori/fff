@@ -4,10 +4,10 @@
 #
 # - Merge request: the flow's Rust checks (fmt, clippy, test, msrv, deny, advisories, shear,
 #   package and rust-standard) and the fork's (clippy-zlob, fff-service), ci-scripts, zig-pin,
-#   native-tests, node-tests and node-contract on Linux, mr-title when the merge request lands
-#   squashed, check-build-linux, the Linux release builds, when a change can affect the build, and
-#   the flow's sakiori-ci-tool-versions. The Rust checks also run in pipelines started by hand, and
-#   the flow's advisories in the schedule's.
+#   native-tests, node-tests, node-contract and packages-check on Linux, mr-title when the merge
+#   request lands squashed, check-build-linux, the Linux release builds, when a change can affect
+#   the build, and the flow's sakiori-ci-tool-versions. The Rust checks also run in pipelines
+#   started by hand, and the flow's advisories in the schedule's.
 # - Push to main: macos-tests, the native suite on the macOS runner.
 # - Schedule on main: git-intake-sync takes upstream through a merge request, and release-tag
 #   checks the tip's contract and cuts the next v<x.y.z> on it when its commits ask for one, once
@@ -27,8 +27,8 @@
 # Release jobs run only in this project.
 #
 # The version of the flow pinned below pins the job images, each by tag and digest, and every tool
-# the jobs run, from the flow's list of tool versions (mise.toml of sakiori-oss/ci at that version,
-# "the list" below). The Linux jobs run in the flow's Rust image, or in its Node.js image where
+# the jobs run but bun (.gitlab/scripts/bun), from the flow's list of tool versions (mise.toml of
+# sakiori-oss/ci at that version, "the list" below). The Linux jobs run in the flow's Rust image, or in its Node.js image where
 # they run only Node.js, and the flow's tools component installs the list's Node.js in the Rust
 # jobs that need it and the list's Rust, Zig and Node.js on macOS. This file pins only the macOS
 # virtual machine image, and the jobs install no system package.
@@ -176,8 +176,22 @@ mr-title:
         exit 1
       }
 
+# Upstream's format, lint and type checks of packages/ (its oxc.yml). Format and lint look only at
+# the files that differ from the upstream commit the fork stands on, which the job finds in the full
+# history (CUSTOM.md, TypeScript checks).
+packages-check:
+  extends: .check
+  image: $NODE_IMAGE
+  variables:
+    GIT_DEPTH: "0"
+  cache: []
+  script:
+    - (cd packages && npm ci --ignore-scripts --no-audit --no-fund)
+    - .gitlab/scripts/packages-check.sh
+
 # The Node package's tests against a release build of libfff_c and fff-mcp, with the list's
-# Node.js beside the Rust image's tools.
+# Node.js beside the Rust image's tools, then upstream's tests on bun, which load the same libfff_c:
+# -o build-e2e keeps make from building it again. npm installs the bun .gitlab/scripts/bun pins.
 node-tests:
   extends: .check-rust
   timeout: 1h
@@ -188,8 +202,11 @@ node-tests:
     - !reference [.tools, before_script]
   script:
     - node --version
-    - (cd packages && npm ci --workspace fff-node --ignore-scripts --no-audit --no-fund)
+    - (cd packages && npm ci --ignore-scripts --no-audit --no-fund)
     - make test-node
+    - (cd .gitlab/scripts/bun && npm ci --ignore-scripts --no-audit --no-fund)
+    - export PATH="$CI_PROJECT_DIR/.gitlab/scripts/bun/node_modules/@oven/bun-linux-x64/bin:$PATH"
+    - make -o build-e2e test-bun test-bun-compile
 
 # publish-npm is the only job on GitLab.com's shared runners, and the group's compute quota pays
 # for it. A release whose npm job cannot run is not cut. COMPUTE_QUOTA_TOKEN is scoped to the
