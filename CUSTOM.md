@@ -61,12 +61,12 @@ The pipeline runs on the shared CI flow of
 `include` line of `.gitlab-ci.yml` names; its README says what each component
 does and what it relies on. That version pins the job images and every tool
 the jobs run, Rust, Zig and Node.js among them, through the flow's list of tool
-versions (`mise.toml` of `sakiori-oss/ci` at that version). Renovate opens
-the merge request that raises it, in all lines together, and changes nothing
-else: on its branch, someone writes the copy of the flow's tasks again with
-`bin/rust-standard write <workspace>`, run in a clone of `sakiori-oss/ci` at the
-new version, and brings the tool versions of `mise.toml` and the Rust of
-`rust-toolchain.toml` to it. `docs/upgrading.md` there says what else a given
+versions (`mise.toml` of `sakiori-oss/ci` at that version). The group's Renovate
+bot opens the merge request that raises it, in all lines together, by the rules
+of the project that runs it, and moves nothing else. The merge request brings
+the copy of the flow's tasks, the tool versions of `mise.toml` and the Rust of
+`rust-toolchain.toml` to the new version; what it could not write, a note on it
+names. `docs/upgrading.md` there says what else a given
 version asks.
 
 The workspace follows the flow's Rust standard, which the `rust-standard` job
