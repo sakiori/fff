@@ -928,8 +928,9 @@ mod tests {
                 "**/*.rs",
                 WatchOptions::default(),
                 Box::new(move |_id, events| {
-                    calls_cb.fetch_add(1, Ordering::SeqCst);
+                    // Counted last: the test reads the events once it sees the count.
                     hits_cb.lock().extend_from_slice(events);
+                    calls_cb.fetch_add(1, Ordering::SeqCst);
                 }),
             )
             .unwrap();

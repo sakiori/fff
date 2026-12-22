@@ -9,6 +9,7 @@ ignore = [
   { id = "RUSTSEC-2025-0141", reason = "every bincode release is affected; bincode 1 comes with heed-types, which heed 0.22 requires" },
   { id = "RUSTSEC-2026-0543", reason = "every chrono release is affected; rmcp 1.7 requires chrono (rmcp 3 drops it, a major update of fff-mcp) and upstream's fff-nvim uses it" },
   { id = "RUSTSEC-2026-0462", reason = "concerns rmcp's Streamable HTTP clients; Cargo.lock gives rmcp no reqwest, hyper or http, which they need, so neither is built" },
+  { id = "RUSTSEC-2026-0706", reason = "concerns git2's DiffBinaryFile::data, which only the binary callback of Diff::foreach or of Repository::diff_blobs can call; the workspace calls neither, and the fix, git2 0.22, needs upstream's Cargo.toml changed" },
   # heapless 0.8 comes only with faster-hex 0.10, whose code uses heapless only without its alloc
   # feature; gix-hash turns alloc on (through std), so none of these heapless types is used.
   { id = "RUSTSEC-2026-0574", reason = "heapless: FindMutView::pop, not used (see above)" },
