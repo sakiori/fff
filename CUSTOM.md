@@ -394,9 +394,10 @@ All Linux runners are unprivileged.
 - `linux-check`: every other pipeline; it holds no credentials other than the
   compile cache's.
 - `sakiori-oss-macos`: the darwin builds and macOS tests, for pushes and
-  hand-started pipelines on `main` and release tags only; set up as _The macOS
-  runner_ in git-intake's `RELEASING.md` describes, except for its two-hour
-  maximum job timeout, which `macos-tests` needs.
+  hand-started pipelines on `main` and release tags only; set up as
+  [docs/macos-runner.md](https://gitlab.com/sakiori-oss/ci/-/blob/main/docs/macos-runner.md)
+  of the shared CI flow describes. `macos-tests` needs its two-hour maximum job
+  timeout.
 
 Every job of a Linux runner finds the configuration of kache, the compile
 cache, and a key for its object store (`KACHE_CONFIG`,
