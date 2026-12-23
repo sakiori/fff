@@ -38,7 +38,7 @@
 # provide; the runner's cache keeps downloads only. No job that builds a release uses it.
 
 include:
-  - component: gitlab.com/sakiori-oss/ci/pipeline@0.12.0
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.14.0
     inputs:
       skip:
         # Merge request pipelines, release tags and the default branch's pushes, schedules and
@@ -49,16 +49,16 @@ include:
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE !~ /^(push|schedule|web|api)$/
           when: never
-  - component: gitlab.com/sakiori-oss/ci/rust@0.12.0
+  - component: gitlab.com/sakiori-oss/ci/rust@0.14.0
   # The checks every Rust project of the group runs, on the whole workspace and by the commands of
   # .mise/tasks/sakiori-ci-rust.toml, the flow's copy. The root Cargo.toml lets advisories fail
   # without blocking, as Cargo.lock is upstream's (CUSTOM.md, Dependency checks).
-  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.12.0
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.14.0
     inputs:
       stage: check
-  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.12.0
-  - component: gitlab.com/sakiori-oss/ci/tools@0.12.0
-  - component: gitlab.com/sakiori-oss/ci/upstream-sync@0.12.0
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.14.0
+  - component: gitlab.com/sakiori-oss/ci/tools@0.14.0
+  - component: gitlab.com/sakiori-oss/ci/upstream-sync@0.14.0
     inputs:
       stage: check
       rules:
