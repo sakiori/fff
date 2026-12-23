@@ -1,7 +1,7 @@
 # fff: the sakiori-oss fork
 
 This is `sakiori-oss/fff`, a fork of [fff](https://github.com/dmtrKovalenko/fff) that
-follows upstream's `main` through regular updates. It changes how fff runs, not how it
+follows upstream's releases through regular updates. It changes how fff runs, not how it
 searches: MCP agents and Node programs of one OS user search a directory through **one
 shared index**, where upstream builds an index in every process. The search and ranking
 code and the MCP tools agents see are upstream's; the frecency data is shared by every
@@ -91,15 +91,19 @@ downloads carry `fff-mcp` only.
 ### Verifying a download
 
 mise checks a download against the release's checksums. To check the signature as well,
-download the archive from the release: each archive and `SHA256SUMS` comes with a
-Sigstore bundle signed by the release's pipeline. `<tag>` is the release tag with its `v`:
+download the archive, `SHA256SUMS` and `SHA256SUMS.sigstore.json` from the release. The
+Sigstore bundle is the signature of the release's pipeline over the checksums:
 
 ```sh
-cosign verify-blob --bundle <file>.sigstore.json \
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   --certificate-oidc-issuer https://gitlab.com \
-  --certificate-identity "https://gitlab.com/sakiori-oss/fff//.gitlab-ci.yml@refs/tags/<tag>" \
-  <file>
+  --certificate-identity https://gitlab.com/sakiori-oss/fff//.gitlab-ci.yml@refs/heads/main \
+  SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
 ```
+
+In releases up to `1.1.1` each archive has a bundle of its own, `<file>.sigstore.json`, and
+the identity ends in `@refs/tags/v<version>`.
 
 ## Release versions
 
@@ -107,10 +111,9 @@ A release is tagged `v<x.y.z>`, a semantic version of the fork's own, starting a
 a breaking change of the fork, its Node package's API among it, or an update to an
 incompatible upstream release raises the major version, a feature the minor, a fix the
 patch. The `fff-mcp` archives and the npm packages carry the release's version, so a range
-such as `^1.0.0` takes every later release of the major version. Each release's notes name
-the upstream release it carries, with the number of upstream commits after it, and list
-the fork's own changes and the upstream updates it took; `fff-mcp --version` reports the
-upstream release as build metadata, `1.3.0+fff-0.11.0`. The releases before `1.0.0`,
+such as `^1.0.0` takes every later release of the major version. Each release's notes list
+the fork's own changes and those of an upstream release it brings; `fff-mcp --version`
+reports the upstream release it carries as build metadata, `1.3.0+fff-0.11.0`. The releases before `1.0.0`,
 `0.11.1-sakiori.<YYYYMMDD>.<n>`, were prereleases, which a range does not follow; replace
 an exact pin of one with `^1.0.0`.
 

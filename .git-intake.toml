@@ -18,7 +18,7 @@ checks = [
   # watch_subscription_test rename tests assert native rename pairing, which a
   # polling walk cannot guarantee. The fork's pipelines run the full suite
   # natively: native-tests on Linux in merge requests, macos-tests on macOS for
-  # main and releases; upstream's CI covers native delivery too.
+  # main; upstream's CI covers native delivery too.
   { name = "test-rust", run = "FFF_TEST_POLL_WATCHER_MS=25 make test-rust TEST_ARGS='--exact --skip raw_notify_nonrecursive_detects_deletion --skip raw_notify_multi_nonrecursive_detects_deletion --skip debounced_nonrecursive_detects_deletion --skip renaming_out_of_a_watched_subtree_still_notifies --skip renaming_into_a_watched_subtree_still_notifies'" },
   { name = "test-mcp", run = "FFF_TEST_POLL_WATCHER_MS=25 make test-mcp TEST_ARGS='--exact --skip raw_notify_nonrecursive_detects_deletion --skip raw_notify_multi_nonrecursive_detects_deletion --skip debounced_nonrecursive_detects_deletion --skip renaming_out_of_a_watched_subtree_still_notifies --skip renaming_into_a_watched_subtree_still_notifies'" },
 ]
@@ -28,12 +28,8 @@ name = "fff"
 url = "https://github.com/dmtrKovalenko/fff.git"
 branch = "main"
 mode = "follow"
-
-# Releases are v<x.y.z>, computed from the Conventional Commits since the previous release and the
-# upstream releases they carry; the dated releases v<base>-sakiori.<YYYYMMDD>.<n> before them stay
-# releases. See git-intake's README, "Semver releases".
-[release]
-upstream = "fff"
+# Upstream's releases, not the tip of its branch; its nightly builds are prereleases and stay out.
 tags = "v*"
-labels = ["sakiori"]
-versioning = "semver"
+# An update writes the changeset of the release it brings, for one package: they are all released
+# together (.cutwater/config.toml).
+changeset = ["@sakiori/fff-node"]

@@ -1,7 +1,7 @@
 # Downstream maintenance
 
 `sakiori-oss/fff` is a downstream fork of
-[fff](https://github.com/dmtrKovalenko/fff) that follows upstream `main`. This
+[fff](https://github.com/dmtrKovalenko/fff) that follows upstream's releases. This
 file holds the maintenance rules the repository does not show. The Node
 package is documented in `packages/fff-node/README.md`.
 
@@ -11,10 +11,12 @@ package is documented in `packages/fff-node/README.md`.
 rewritten. Merges fast-forward; _Squash commits_ is ticked by default.
 
 - A downstream change is one merge request from a branch off `main` with one
-  logical change. It lands as one squashed commit: the title is its subject
-  ([Merge request titles](#merge-request-titles)), the description its body,
-  saying what changed and why. Do not squash or rewrite the branch by hand; a
-  merged branch is not reused.
+  logical change. It lands as one squashed commit: the title is its subject, a
+  Conventional Commit such as `fix(watch): …`, the description its body, saying
+  what changed and why. Do not squash or rewrite the branch by hand; a merged
+  branch is not reused.
+- A change to what a release ships carries a changeset
+  ([Releases](#releases)); the `cutwater-check` job asks for it.
 - Verify the change against the current `main` before queuing it, and update
   [Downstream changes](#downstream-changes) when it adds or removes one.
 - Only a Maintainer queues it, leaving _Squash commits_ ticked:
@@ -38,16 +40,19 @@ rewritten. Merges fast-forward; _Squash commits_ is ticked by default.
   while it catches the update up. `git intake land --resume` only ends a pause
   that an interrupted run left.
 
+The release merge request (_Release_, from `cutwater/release`) is queued like a
+downstream change; `cutwater-mr` leaves it as it is while it is queued.
+
 The native suite and `make test-node` run on macOS only after the merge, in
 `main`'s pipeline; a failure there is fixed forward on `main`.
 
 ## Upstream updates
 
 [git intake](https://gitlab.com/sakiori-oss/git-intake) 0.7.2 or later takes
-upstream in, as `.git-intake.toml` configures. The daily `git-intake-sync` job
-opens the update's merge request or catches it up with `main`. A conflict
-fails the job; resolve it in a clone, against the intended behavior of both
-sides:
+upstream in, as `.git-intake.toml` configures: its newest release `v<x.y.z>`, not
+the tip of its `main`. The daily `git-intake-sync` job opens the update's merge
+request or catches it up with `main`. A conflict fails the job; resolve it in a
+clone, against the intended behavior of both sides:
 
 ```bash
 git intake sync       # meets the conflict in an update worktree
@@ -56,16 +61,28 @@ git intake verify     # optional: the install and checks of .git-intake.toml
 git intake finish     # pushes the update to its merge request
 ```
 
+The update commits its own changeset, `.changeset/fff-<version>.md`, with
+upstream's changes and the bump of its version: an upstream release outside the
+caret range of the one before, as 0.12.0 is after 0.11.0, is `major`. It writes
+none when the upstream commit it takes, or the one the update before it took, is
+no release `v<x.y.z>` of upstream's, as the `Intake-Tag` of the last sync merge
+tells. Then `cutwater-check` fails: write the file by hand on
+`git-intake/update`, by the same rule from the release `fff-mcp --version` names.
+
+An upstream commit that cannot wait for a release is taken by name, with
+`git intake start fff=<commit>` in place of `sync`; the commits before it on
+upstream's `main` come with it.
+
 An update whose pipeline fails, on a test of upstream's too, does not land until
 someone pushes a fix to `git-intake/update`, or a change that leaves the test
 out and says why.
 
 The pipeline runs on the shared CI flow of
 [sakiori-oss/ci](https://gitlab.com/sakiori-oss/ci), at the version every
-`include` line of `.gitlab-ci.yml` names; its README says what each component
+`include` line of the flow in `.gitlab-ci.yml` names; its README says what each component
 does and what it relies on. That version pins the job images and every tool
-the jobs run but bun ([TypeScript checks](#typescript-checks)), Rust, Zig and
-Node.js among them, through the flow's list of tool versions (`mise.toml` of
+the jobs run but bun ([TypeScript checks](#typescript-checks)) and cutwater, whose
+own `include` line pins it, Rust, Zig and Node.js among them, through the flow's list of tool versions (`mise.toml` of
 `sakiori-oss/ci` at that version). The group's Renovate
 bot opens the merge request that raises it, in all lines together, by the rules
 of the project that runs it, and moves nothing else. The merge request brings
@@ -122,7 +139,7 @@ OS file watchers, the last two with zlob.
 [`packages-check`](#typescript-checks), then the tests with polling watchers
 (`make test-rust` and `make test-mcp`). `rust:check` runs the suite with the OS
 file watchers of the machine; the pipeline does so on Linux in merge requests and
-on macOS for `main` and releases. `verify` alone runs a failed test again, and
+on macOS for `main`. `verify` alone runs a failed test again, and
 only the tests that the profile `verify` of `.config/nextest.toml` names, with
 the reason: they fail when FSEvents loses their one change, or tells next to
 nothing for minutes.
@@ -178,7 +195,7 @@ and commit the result with the update.
 `deny.toml` checks every dependency in two of the flow's jobs. `deny`, for
 licences, bans and sources, blocks: only a change of the dependencies or of
 `deny.toml` fails it. `advisories`, for RustSec advisories and yanked
-releases, runs in merge requests, rehearsals and the daily schedule and may
+releases, runs in merge requests, pipelines started by hand and the daily schedule and may
 fail without blocking, because `Cargo.lock` is upstream's and a new advisory can
 turn any pipeline orange, the merge queue's and the upstream update's included,
 without a change of its own. `advisories-may-fail` in
@@ -315,56 +332,80 @@ there proves nothing. For each upstream commit that touches them:
 
 ## Releases
 
-A release is the pipeline of a protected tag `v<x.y.z>` on `main`, versioned by
-git intake under `semver` (git-intake's README, "Semver releases") from the
-largest change since the previous release, the fork's and upstream's: `!` or a
-`BREAKING CHANGE:` footer raises the major, `feat` the minor, `fix`, `perf` and
-`revert` the patch; other types ask for none. An upstream subject that is no
-Conventional Commit counts as a patch; an upstream release outside the caret
-range of the previous one raises the major. The dated releases
-`v<base>-sakiori.<YYYYMMDD>.<n>` before `v1.0.0` stay releases. The tag and
-notes name the upstream release it carries, and `fff-mcp --version` shows it
-as build metadata: `1.3.0+fff-0.11.0`.
+[cutwater](https://gitlab.com/sakiori-oss/cutwater) releases the fork, as
+`.cutwater/config.toml` configures: the archives of `fff-mcp` and the npm
+packages `@sakiori/fff-node` and `@sakiori/fff-bin-*` together, at one version
+and under one tag, `v<x.y.z>`. The version is a semantic version of the fork's
+own. `.cutwater/versions.toml` holds the last released one, and only cutwater
+changes it, with the `version` of the packages' `package.json`. The crates keep
+upstream's versions, and `fff-mcp --version` shows both, upstream's as build
+metadata: `1.3.0+fff-0.11.0`.
 
-- The schedule's `release-tag` job cuts the tag when the commits ask for a
-  release; nobody picks a version or pushes a release tag. Running the schedule
-  by hand cuts an off-cycle release.
-- No release is cut while the group's compute minutes cannot run
-  `publish-npm`: the `compute-quota` job fails and says how many remain; run
-  the schedule by hand once there are enough.
-- Rollback is forward: a revert on `main` and an off-cycle release.
-- A pipeline started by hand on `main` is a rehearsal,
-  `<x.y.z>-rehearsal.<YYYYMMDD>`, that publishes nothing; run one after
-  changing the build.
-- A failed release is finished by retrying its failed jobs, never cut again.
-  When the npm job failed, retry only that job: npm never replaces a version,
-  so a release whose builds ran again after some packages were published
-  cannot be completed. Then leave the version and cut an off-cycle release
-  once `main` moves on. A failure the tagged commit causes is fixed on `main`:
-  the next tag is the release, and the failed tag stays.
-- A failed dated release is not finished once a semver release is published:
-  its scripts would move npm's `latest` back.
+**Asking for a release.** A change that users of the archives or packages would
+notice carries a changeset, a file in `.changeset/` with the bump and the text of
+the release notes:
 
-### Merge request titles
+```bash
+cutwater add --unit fff-mcp:minor --message "The service …"
+```
 
-A downstream merge request's title is a Conventional Commit,
-`<type>[(<scope>)][!]: <description>`, by commitlint's conventional
-configuration: types `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`,
-`refactor`, `revert`, `style`, `test`; a breaking change takes `!` or a
-`BREAKING CHANGE: <what breaks>` footer at the end of the description; the
-description does not start with a capital (`fix: Update …` fails); at most
-100 characters. Retitle GitLab's `Revert "…"` as `revert: …`.
+- `major` breaks a user, `minor` adds something, `patch` corrects something.
+  Any package of the group will do: all are released at the highest bump.
+- `cutwater-check` asks for one when a file changes that a release is built from;
+  `.cutwater/config.toml` names them. When users would notice nothing,
+  `cutwater add --empty` says so.
+- The checks of `git intake verify` do not include it: `cutwater check --base
+  origin/main` runs it on a machine.
 
-The `mr-title` job checks every squashed merge request, ignoring draft
-prefixes; `make mr-title-check TITLE='…'` runs it locally. A pipeline checks
-the title and description it started with, and marking ready starts none: run
-the pipeline again once both are final, before queuing.
+**Making a release.** While changesets are pending, `cutwater-mr` keeps the merge
+request _Release_ open, with the next version and the notes. A Maintainer reads
+them, sees its pipeline pass and queues it; nothing else releases, neither the
+schedule nor a tag. Its pipeline builds every platform and lays the files into the
+packages (`stage-npm`), so it shows a broken build, on macOS too, before anything
+is published; whether a package or an archive is complete, `cutwater-publish`
+checks before its first publication. When it lands, `main`'s pipeline runs the native tests on macOS, builds
+again, and `cutwater-publish` signs `SHA256SUMS`, publishes the npm packages,
+the platform packages before `@sakiori/fff-node`, uploads the archives, and only
+then creates the tag and the GitLab Release.
+
+**Finishing a release that stopped.** Retry the failed job in the pipeline of the
+release commit; no other pipeline publishes it. `cutwater-publish` skips what is
+published and goes on with the rest. Do not run the builds again while their
+artifacts exist (30 days): a file that is uploaded already and was built anew to
+other bytes stops the job. What cannot be finished, because the commit itself is
+at fault, is left: fix it on `main` with a changeset, and the next release takes
+its place.
+
+**Taking a release back.** Neither npm nor the project replaces a published
+version. Revert the change on `main` with a changeset and release again.
+
+**Files.** The release links `fff-mcp-v<x.y.z>-<target>.tar.gz` for four targets,
+`SHA256SUMS`, and its Sigstore bundle `SHA256SUMS.sigstore.json`, whose
+certificate names `main`'s pipeline; `README.md`, _Verifying a download_, shows the
+check. A tag never moves, and tags of releases before cutwater stay.
+
+### Macs on Intel, until 2.0.0
+
+The next major release, 2.0.0, is the first without a package and an archive for
+Macs on Intel; every 1.x release has both. The merge request that brings the
+`major` changeset of 2.0.0 removes, and says so in a changeset:
+
+- in `.cutwater/config.toml`, the unit `@sakiori/fff-bin-darwin-x64`, its line in
+  the group, and the asset `x86_64-apple-darwin` of `fff-mcp`;
+- the directory `packages/fff-bin-darwin-x64`;
+- the target `x86_64-apple-darwin` in `.gitlab-ci.yml` (`build-darwin`),
+  `.gitlab/scripts/build-release.sh`, with its run through Rosetta, and
+  `.gitlab/scripts/stage-npm.sh`, and the package in the test of `npm-trust.mjs`;
+- Macs on x64 in `README.md`, `packages/fff-node/README.md` and
+  `packages/fff-node/src/platform.ts`.
 
 ### npm versions
 
-`@sakiori/fff-node` and its platform packages are published at the release's
-version, the Node package pinning the platform packages exactly. A version
-above npm's `latest` goes to `latest`, a lower one to `superseded`.
+`@sakiori/fff-node` names the platform packages as optional dependencies at
+exactly its own version. The committed manifest leaves them out, because a
+release's packages are not on npm yet when its commit lands and `npm ci` would
+fail on them; `stage-npm` adds them for the release. A version above npm's
+`latest` goes to `latest`, a lower one to `superseded`.
 
 The package's contract is its public API, reported by API Extractor into
 `packages/fff-node/etc/fff-node.api.md`, plus the manifest's `exports`,
@@ -373,32 +414,23 @@ commit the report; `make node-api-check` fails while it is stale. API Extractor
 and TypeScript are pinned exactly; update either in its own merge request and
 review the report diff.
 
-The contract check compares the commit a merge request lands with the
-previous release (`git intake release version --json`). A removed or changed
-declaration needs a major change; any other difference, a changed manifest
-field included, at least a minor one. A member moved to another declaration
-counts as removed. Whether an `engines`, `os` or `cpu` change breaks consumers
-is the author's call: mark it breaking when it does. To fix a failure, mark
-the change it names:
+cutwater runs `.gitlab/scripts/contract-check.mjs` in `cutwater-check` and
+`cutwater-goal`. It compares the contract with that of the last release, and the
+bump the pending changesets lead to with the smallest one the difference allows:
+`major` for a removed or changed declaration, `minor` for any other difference, a
+changed manifest field included. A member moved to another declaration counts as
+removed. When it fails, add a changeset with the bump it names, also in the
+upstream update, beside the one the update wrote. Whether an `engines`, `os` or
+`cpu` change breaks consumers is the author's call: mark it `major` when it does.
+The check needs the full history and Node.js. The `node-contract` job runs
+`make sync-js-api-check`, `make node-api-check` and `make test-ci-scripts` in every
+merge request.
 
-- squashed merge request: retitle it (`feat: …`, or mark it breaking) and run
-  the pipeline again;
-- upstream update: on `git-intake/update`, run `make node-api` if stale and
-  push a commit on top that marks it, `feat(node): …` or `feat(node)!: …`; git
-  intake keeps it through catch-ups;
-- other unsquashed merge request: push such a commit, or tick _Squash commits_
-  and mark it in the title or description.
-
-`release-tag` runs the check on `main`'s tip and cuts no tag when it fails:
-land a merge request that marks the change, then run the schedule by hand.
-
-`make node-contract-check` checks `HEAD` as unsquashed; set
-`CI_MERGE_REQUEST_SQUASH_ON_MERGE=true`, `CI_MERGE_REQUEST_TITLE` and
-`CI_MERGE_REQUEST_DESCRIPTION` for a squashed one. It needs git intake on the
-`PATH`, the full history, `origin/main` and the release tags
-(`git fetch origin '+refs/tags/v*:refs/tags/v*'`). The `node-contract` job
-runs it in every merge request, with `make sync-js-api-check`,
-`make node-api-check` and `make test-ci-scripts`.
+npm takes the packages through trusted publishing: it trusts this project's
+`.gitlab-ci.yml` with the environment `npm`, and the packages carry provenance. A
+pipeline started by hand on `main` asks npm for each package whether it does, in
+the job `npm-trust`, and publishes nothing. Run one after a change of a package's
+settings on npmjs.com.
 
 ### New npm packages
 
@@ -409,16 +441,16 @@ first version is published with a token:
    checked, _Read and write_ on the `@sakiori` scope (publish and stage),
    expiring within days.
 2. Store it as `NPM_TOKEN`: protected, masked and hidden, environment `npm`.
-3. Release; when no commit since the last release asks for one, land one that
-   does, then run the schedule by hand.
+3. List the package in `.cutwater/config.toml`, in the group too, and in
+   `.gitlab/scripts/stage-npm.sh`, with a changeset, and release.
 4. In each new package's settings, add a GitLab CI/CD trusted publisher:
    namespace `sakiori-oss`, project `fff`, CI file `.gitlab-ci.yml`,
    environment `npm`, _Allowed actions_ `npm publish`; under _Publishing
    access_, _Require two-factor authentication and disallow bypass 2fa tokens_.
-5. Release again within two days, or the unused trusted publisher expires and
-   has to be added again. `npm view @sakiori/fff-node@<version> _npmUser` then
-   names the publisher, not the token's account.
-6. Delete `NPM_TOKEN` and revoke the token.
+5. Delete `NPM_TOKEN` and revoke the token.
+6. Release again within two days, or the unused trusted publisher expires and
+   has to be added again. `npm view <package>@<version> _npmUser` then names the
+   publisher, not the token's account.
 
 ## Project settings
 
@@ -426,10 +458,15 @@ first version is published with a token:
   refuses _Require_); squash template `%{title}`, blank line, `%{description}`;
   _Pipelines must succeed_ on; _Skipped pipelines are considered successful_,
   automatic rebase and merge trains off.
-- `main` protected: push No one, merge Maintainers. Nothing protects
-  `git-intake/update`; merge request pipelines get no protected variables or
-  runners.
+- `main` protected: push No one, merge Maintainers. `cutwater/release` protected:
+  push Maintainers with force push, merge No one. Nothing protects
+  `git-intake/update`.
+- Merge request pipelines may use protected variables and runners, which GitLab
+  gives them only where both branches are protected: the release merge request
+  alone.
 - Tags `v*` protected, created by Maintainers, never moved or deleted.
+- The resource groups `cutwater-mr` and `cutwater-publish` process the oldest
+  pipeline first (`process_mode=oldest_first`, which only the API sets).
 - Package registry visible to everyone; pipeline variables allowed to no one;
   the group refuses duplicate generic packages.
 - Pipelines of forks do not run in this project
@@ -439,23 +476,26 @@ first version is published with a token:
   `GO_IMAGE` or `NODE_IMAGE` in the project or group: each would override the
   flow's choice of runner, Git strategy or job image.
 - `GITLAB_TOKEN`: the group release bot's personal access token (`api`,
-  `write_repository`), environment `git-intake`. `COMPUTE_QUOTA_TOKEN`: a
-  `read_api` token of a dedicated group Owner, since only Owners see compute
-  usage, environment `compute-quota`. Both protected, masked and hidden;
-  replace them before they expire.
+  `write_repository`), environment `git-intake`. `CUTWATER_GITLAB_TOKEN`: a
+  personal access token (`api`) of a bot with the Maintainer role here, which
+  creates the tags `v*`; once for the environment `cutwater-mr` and once for
+  `npm`, where `cutwater-publish` runs. All protected, masked and hidden; replace
+  them before they expire.
 - One daily pipeline schedule on `main`, owned by the release bot.
-- Project members are Maintainers or above: npm's trusted publisher binds the
-  project and environment `npm`, not a protected ref.
-- Instance runners stay on for the npm job alone, as trusted publishing
-  accepts only GitLab.com's shared runners; the group keeps them off for its
-  other projects, so its compute quota goes to npm publishing.
+- Who may push a branch here could publish to npm: its trusted publisher binds the
+  project, `.gitlab-ci.yml` and the environment `npm`, not a protected ref. So only
+  Maintainers and the group's bots are members, the Renovate bot as a Developer.
+- Instance runners stay on for `cutwater-publish` and `npm-trust` alone, as trusted
+  publishing accepts only GitLab.com's shared runners. `cutwater-publish` runs in
+  every pipeline of `main`, about a minute each. When the group's compute minutes
+  run out, it fails; retry it once there are minutes again.
 
 ## Runners
 
 All Linux runners are unprivileged.
 
-- `linux`: protected refs only (release tags and `main`, the schedule's
-  included), a fresh clone per job.
+- `linux`: protected refs only (`main`, the schedule's pipelines included, and the
+  release merge request), a fresh clone per job.
 - `linux-intake`: the pipelines of upstream updates, whose merge requests come
   from `git-intake/` branches, ahead of every other unprotected pipeline;
   unprotected.
@@ -463,8 +503,8 @@ All Linux runners are unprivileged.
   unprotected.
 - `linux-check`: every other pipeline; it holds no credentials other than the
   compile cache's.
-- `sakiori-oss-macos`: the darwin builds and macOS tests, for pushes and
-  hand-started pipelines on `main` and release tags only; set up as
+- `sakiori-oss-macos`: the darwin builds and macOS tests, for pushes to `main` and
+  the release merge request only; set up as
   [docs/macos-runner.md](https://gitlab.com/sakiori-oss/ci/-/blob/main/docs/macos-runner.md)
   of the shared CI flow describes. `macos-tests` needs its two-hour maximum job
   timeout.

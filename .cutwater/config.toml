@@ -1,0 +1,105 @@
+# The releases of the fork, by cutwater; CUSTOM.md, Releases, says how one is made.
+
+# Merge requests land through the merge queue, the release merge request too; cutwater leaves one
+# assigned to this account as it is.
+[gitlab]
+merge-queue = ["sakiori-merge"]
+
+# NPM_TOKEN exists only for a package's first publication; without it npm publishes through
+# trusted publishing, with the job's ID token.
+[npm]
+token-variable = "NPM_TOKEN"
+
+# `shipped` and `built-from` name the files a release is made of: a change to one needs a changeset.
+# The group's packages are all built from the crates, so fff-mcp alone names them, and a changeset
+# for any member will do. Left out on purpose: tests and benchmarks, the crates of the Neovim and
+# Python packages, which the fork does not publish, the scripts that build and lay out a release
+# with the lock file of packages/, and rust-toolchain.toml, mise.toml and .gitlab-ci.yml, which every
+# raise of the shared CI flow changes. A change to one of these that users should hear of gets a
+# changeset by hand.
+[[unit]]
+name = "fff-mcp"
+path = "crates/fff-mcp"
+adapter = "none"
+shipped = ["!/tests/"]
+built-from = [
+  "/Cargo.toml",
+  "/Cargo.lock",
+  "/.cargo/config.toml",
+  "/LICENSE",
+  "/crates/",
+  "!/crates/fff-nvim/",
+  "!/crates/fff-python/",
+  "!/crates/*/tests/",
+  "!/crates/*/benches/",
+  "!/crates/*/README.md",
+]
+assets = [
+  "dist/fff-mcp-v{version}-x86_64-unknown-linux-musl.tar.gz",
+  "dist/fff-mcp-v{version}-aarch64-unknown-linux-musl.tar.gz",
+  "dist/fff-mcp-v{version}-aarch64-apple-darwin.tar.gz",
+  "dist/fff-mcp-v{version}-x86_64-apple-darwin.tar.gz",
+]
+
+[[unit]]
+name = "@sakiori/fff-node"
+path = "packages/fff-node"
+adapter = "npm"
+shipped = ["/src/", "/package.json", "/README.md", "/tsconfig.json", "/tsconfig.build.json"]
+required-files = ["LICENSE", "dist/index.js", "dist/index.d.ts", "dist/watch-delivery.js"]
+
+[[unit]]
+name = "@sakiori/fff-bin-darwin-arm64"
+path = "packages/fff-bin-darwin-arm64"
+adapter = "npm"
+required-files = ["LICENSE", "fff-mcp", "libfff_c.dylib"]
+
+[[unit]]
+name = "@sakiori/fff-bin-darwin-x64"
+path = "packages/fff-bin-darwin-x64"
+adapter = "npm"
+required-files = ["LICENSE", "fff-mcp", "libfff_c.dylib"]
+
+[[unit]]
+name = "@sakiori/fff-bin-linux-arm64-gnu"
+path = "packages/fff-bin-linux-arm64-gnu"
+adapter = "npm"
+required-files = ["LICENSE", "fff-mcp", "libfff_c.so"]
+
+[[unit]]
+name = "@sakiori/fff-bin-linux-arm64-musl"
+path = "packages/fff-bin-linux-arm64-musl"
+adapter = "npm"
+required-files = ["LICENSE", "fff-mcp", "libfff_c.so"]
+
+[[unit]]
+name = "@sakiori/fff-bin-linux-x64-gnu"
+path = "packages/fff-bin-linux-x64-gnu"
+adapter = "npm"
+required-files = ["LICENSE", "fff-mcp", "libfff_c.so"]
+
+[[unit]]
+name = "@sakiori/fff-bin-linux-x64-musl"
+path = "packages/fff-bin-linux-x64-musl"
+adapter = "npm"
+required-files = ["LICENSE", "fff-mcp", "libfff_c.so"]
+
+[[group]]
+name = "fff"
+units = [
+  "fff-mcp",
+  "@sakiori/fff-node",
+  "@sakiori/fff-bin-darwin-arm64",
+  "@sakiori/fff-bin-darwin-x64",
+  "@sakiori/fff-bin-linux-arm64-gnu",
+  "@sakiori/fff-bin-linux-arm64-musl",
+  "@sakiori/fff-bin-linux-x64-gnu",
+  "@sakiori/fff-bin-linux-x64-musl",
+]
+tag = "v{version}"
+
+# The change of the Node package's contract asks for a minimum bump (CUSTOM.md, npm versions).
+[[check]]
+name = "node-contract"
+command = ["node", ".gitlab/scripts/contract-check.mjs"]
+steps = ["check", "goal"]

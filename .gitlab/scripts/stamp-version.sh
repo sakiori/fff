@@ -1,27 +1,24 @@
 #!/bin/sh
-# Stamps a release or rehearsal version into the fff-mcp package of crates/fff-mcp/Cargo.toml
-# and Cargo.lock in the working tree only, so the binary reports it. The CI passes
-# RELEASE_VERSION of `git intake release version` with RELEASE_UPSTREAM as build metadata,
-# 1.3.0+fff-0.11.0. The stamp is never committed.
+# Stamps the version of a build into the fff-mcp package of crates/fff-mcp/Cargo.toml and
+# Cargo.lock in the working tree only, so the binary reports it: the fork's version, which
+# .cutwater/versions.toml holds for fff-mcp, with the upstream release as build metadata, which is
+# the version Cargo.toml comes with: 1.3.0+fff-0.11.0. The stamp is never committed.
 #
-#   .gitlab/scripts/stamp-version.sh <x.y.z>[-rehearsal.<YYYYMMDD>][+<metadata>]
+#   .gitlab/scripts/stamp-version.sh
 set -eu
 cd "$(dirname "$0")/../.."
 
-version=${1:?usage: stamp-version.sh <version>}
-# A release's version or a rehearsal's, with optional build metadata; nothing else reaches the
-# sed replacement.
-if ! printf '%s\n' "$version" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rehearsal\.[0-9]{8})?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'; then
-  echo "not a release version: $version" >&2
-  exit 1
-fi
-
 manifest=crates/fff-mcp/Cargo.toml
 committed=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$manifest")
-if ! printf '%s\n' "$committed" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
-  echo "$manifest holds the version '${committed:-(none)}', not a plain X.Y.Z" >&2
-  exit 1
-fi
+released=$(sed -n 's/^fff-mcp = { version = "\([^"]*\)".*/\1/p' .cutwater/versions.toml)
+# Nothing but a plain version reaches the sed replacement.
+plain() { # <version> <file>
+  printf '%s\n' "$1" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' ||
+    { echo "$2 holds the version '${1:-(none)}' of fff-mcp, not a plain X.Y.Z" >&2; exit 1; }
+}
+plain "$committed" "$manifest"
+plain "$released" .cutwater/versions.toml
+version="$released+fff-$committed"
 
 # The package's version line in the manifest, and the line after `name = "fff-mcp"` in
 # Cargo.lock. Each file must change in exactly one line.

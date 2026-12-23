@@ -1,0 +1,12 @@
+# The released version of every unit, and the tag of its release. Only `cutwater
+# init` and `cutwater version` write this file.
+
+[units]
+"@sakiori/fff-bin-darwin-arm64" = { version = "1.1.1", seeded = true }
+"@sakiori/fff-bin-darwin-x64" = { version = "1.1.1", seeded = true }
+"@sakiori/fff-bin-linux-arm64-gnu" = { version = "1.1.1", seeded = true }
+"@sakiori/fff-bin-linux-arm64-musl" = { version = "1.1.1", seeded = true }
+"@sakiori/fff-bin-linux-x64-gnu" = { version = "1.1.1", seeded = true }
+"@sakiori/fff-bin-linux-x64-musl" = { version = "1.1.1", seeded = true }
+"@sakiori/fff-node" = { version = "1.1.1", seeded = true }
+fff-mcp = { version = "1.1.1", seeded = true }

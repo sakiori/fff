@@ -4,72 +4,92 @@
 #
 # - Merge request: the flow's Rust checks (fmt, clippy, test, msrv, deny, advisories, shear,
 #   package and rust-standard) and the fork's (clippy-zlob, fff-service), ci-scripts, zig-pin,
-#   native-tests, node-tests, node-contract and packages-check on Linux, mr-title when the merge
-#   request lands squashed, check-build-linux, the Linux release builds, when a change can affect
-#   the build, and the flow's sakiori-ci-tool-versions. The Rust checks also run in pipelines
-#   started by hand, and the flow's advisories in the schedule's.
-# - Push to main: macos-tests, the native suite on the macOS runner.
-# - Schedule on main: git-intake-sync takes upstream through a merge request, and release-tag
-#   checks the tip's contract and cuts the next v<x.y.z> on it when its commits ask for one, once
-#   compute-quota finds the group's compute minutes enough for publish-npm.
-# - Release tag: release-check, release-version, build-linux, build-darwin and macos-tests,
-#   pack-npm, sign, publish-npm, publish, and release last: the GitLab Release.
-# - Started by hand on main: a rehearsal of a release with the version <x.y.z>-rehearsal.<day>,
-#   whose rehearse-npm only reads the registry; nothing is signed or published.
+#   native-tests, node-tests, node-contract and packages-check on Linux, cutwater-check, which asks
+#   a change to what a release ships for a changeset, check-build-linux, the Linux release builds,
+#   when a change can affect the build, and the flow's sakiori-ci-tool-versions.
+# - The release merge request, from the branch cutwater/release: the same checks, but for
+#   cutwater-check, and the release builds, build-linux and build-darwin, whose files stage-npm
+#   puts into the npm packages; cutwater-goal checks the versions and the Node contract.
+# - Push to main: macos-tests, the native suite on the macOS runner, and cutwater-mr, which keeps
+#   the release merge request. When the commit is that of a landed release merge request,
+#   build-linux, build-darwin and stage-npm build the release, and cutwater-publish signs SHA256SUMS
+#   over the archives, publishes the npm packages, uploads the archives, tags the commit v<x.y.z>
+#   and creates the GitLab Release; in every other pipeline of main it checks that the last release
+#   is complete.
+# - Schedule on main: git-intake-sync takes upstream's releases through a merge request, and the
+#   flow's advisories run.
+# - Started by hand on main: the Rust checks, and npm-trust, which asks npm whether it trusts this
+#   pipeline to publish each package, and publishes nothing.
+# - A tag starts no pipeline: cutwater-publish creates it once everything is published.
 #
-# The flow's pipeline component chooses each pipeline's runner: a pipeline of a protected ref, a
-# release tag's or the default branch's, runs on the group's runner tagged linux, which takes
-# protected refs only, and clones a fresh working copy for each job; every other pipeline runs on
-# an unprotected one. publish-npm alone runs on GitLab.com's shared runners, which npm's trusted
-# publishing requires. Apple's SDK may be used only on Apple hardware, so darwin targets build
-# natively on the forks' Apple silicon runner, which takes this project's jobs tagged
-# sakiori-oss-macos only from protected refs and runs each in a disposable macOS virtual machine.
-# Release jobs run only in this project.
+# The flow's pipeline component chooses each pipeline's runner: a pipeline of a protected ref, the
+# default branch's or the release merge request's, runs on the group's runner tagged linux, which
+# takes protected refs only, and clones a fresh working copy for each job; every other pipeline
+# runs on an unprotected one. cutwater-publish and npm-trust run on GitLab.com's shared runners,
+# which npm's trusted publishing requires. Apple's SDK may be used only on Apple hardware, so
+# darwin targets build natively on the forks' Apple silicon runner, which takes this project's jobs
+# tagged sakiori-oss-macos only from protected refs and runs each in a disposable macOS virtual
+# machine. Release jobs run only in this project.
 #
 # The version of the flow pinned below pins the job images, each by tag and digest, and every tool
-# the jobs run but bun (.gitlab/scripts/bun), from the flow's list of tool versions (mise.toml of
-# sakiori-oss/ci at that version, "the list" below). The Linux jobs run in the flow's Rust image, or in its Node.js image where
-# they run only Node.js, and the flow's tools component installs the list's Node.js in the Rust
-# jobs that need it and the list's Rust, Zig and Node.js on macOS. This file pins only the macOS
-# virtual machine image, and the jobs install no system package.
+# the jobs run but bun (.gitlab/scripts/bun) and cutwater, from the flow's list of tool versions
+# (mise.toml of sakiori-oss/ci at that version, "the list" below). The Linux jobs run in the flow's
+# Rust image, or in its Node.js image where they run only Node.js, and the flow's tools component
+# installs the list's Node.js in the Rust jobs that need it and the list's Rust, Zig and Node.js on
+# macOS. This file pins only cutwater and the macOS virtual machine image, and the jobs install no
+# system package.
 #
 # The check jobs that compile Rust on Linux, in merge requests and, for the flow's Rust checks, in
-# rehearsals too, share compiled crates through kache (.kache), the compile cache the runners
-# provide; the runner's cache keeps downloads only. No job that builds a release uses it.
+# pipelines started by hand too, share compiled crates through kache (.kache), the compile cache
+# the runners provide; the runner's cache keeps downloads only. No job that builds a release uses it.
 
 include:
-  - component: gitlab.com/sakiori-oss/ci/pipeline@0.14.0
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.15.0
     inputs:
       skip:
-        # Merge request pipelines, release tags and the default branch's pushes, schedules and
-        # pipelines started by hand or by the API run; no other pipeline does.
-        - if: $CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+        # Merge request pipelines and the default branch's pushes, schedules and pipelines started
+        # by hand or by the API run; no other pipeline does.
+        - if: $CI_COMMIT_TAG
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE !~ /^(push|schedule|web|api)$/
           when: never
-  - component: gitlab.com/sakiori-oss/ci/rust@0.14.0
+  - component: gitlab.com/sakiori-oss/ci/rust@0.15.0
   # The checks every Rust project of the group runs, on the whole workspace and by the commands of
   # .mise/tasks/sakiori-ci-rust.toml, the flow's copy. The root Cargo.toml lets advisories fail
   # without blocking, as Cargo.lock is upstream's (CUSTOM.md, Dependency checks).
-  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.14.0
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.15.0
     inputs:
       stage: check
-  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.14.0
-  - component: gitlab.com/sakiori-oss/ci/tools@0.14.0
-  - component: gitlab.com/sakiori-oss/ci/upstream-sync@0.14.0
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/tools@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/upstream-sync@0.15.0
     inputs:
       stage: check
       rules:
         - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_PROJECT_PATH == "sakiori-oss/fff"
+  # The jobs cutwater-check, cutwater-goal, cutwater-mr, cutwater-released and cutwater-publish.
+  # cutwater-goal and cutwater-publish take the files of the stages before their own, and
+  # cutwater-publish publishes nothing when a job there failed, macos-tests among them.
+  - component: gitlab.com/sakiori-oss/cutwater/release@0.5.0
+    inputs:
+      image: $NODE_IMAGE
+      check-stage: check
+      goal-stage: release
+      mr-stage: release
+      publish-stage: release
+      publish-tags:
+        - saas-linux-small-amd64
+      # The environment npm's trusted publishers name.
+      environment: npm
+      npm-auth: trusted-publishing
+      sign-checksums: true
 
 stages:
   - check
   - build
   - pack
-  - sign
-  - publish
   - release
 
 variables:
@@ -136,45 +156,18 @@ native-tests:
     - make test-rust
     - make test-mcp
 
-# The Node package's contract: its API report is current, and the change the commits of the
-# commit the merge request lands ask for covers the contract's change since the previous release.
-# The contract check runs git intake, which reads the full history; it compares with the release
-# tags, which the job fetches with the target branch. Also the tests of the release scripts.
+# The Node package's API report is current, and the tests of the pipeline's scripts. The change of
+# the contract since the last release is cutwater-check's and cutwater-goal's to judge
+# (.cutwater/config.toml).
 node-contract:
-  extends:
-    - .check
-    - .tools
+  extends: .check
   image: $NODE_IMAGE
-  variables:
-    GIT_DEPTH: "0"
-    SAKIORI_CI_TOOLS: git-intake
   cache: []
   script:
     - (cd packages && npm ci --workspace fff-node --ignore-scripts --no-audit --no-fund)
-    - git fetch --quiet --no-tags --prune origin '+refs/tags/v*:refs/tags/v*'
-      "+refs/heads/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME:refs/remotes/origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
     - make sync-js-api-check
     - make node-api-check
     - make test-ci-scripts
-    - make node-contract-check
-
-# A merge request that lands squashed lands its title as the subject git intake versions the next
-# release by, so the title is a Conventional Commit. The update's merge requests land unsquashed.
-mr-title:
-  extends: .check
-  image: $NODE_IMAGE
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SQUASH_ON_MERGE == "true"
-  cache: []
-  script:
-    - (cd .gitlab/scripts && npm ci --ignore-scripts --no-audit --no-fund)
-    # The title without GitLab's draft prefix, which it drops when the merge request is ready.
-    - |
-      node .gitlab/scripts/mr-title.mjs "$CI_MERGE_REQUEST_TITLE" |
-        .gitlab/scripts/node_modules/.bin/commitlint --config .gitlab/scripts/commitlint.config.mjs || {
-        echo "commitlint's lines above name the rules the title breaks. It must be a Conventional Commit, <type>[(<scope>)][!]: <description>, such as fix(watch): …; CUSTOM.md, Merge request titles, lists the rules." >&2
-        exit 1
-      }
 
 # Upstream's format, lint and type checks of packages/ (its oxc.yml). Format and lint look only at
 # the files that differ from the upstream commit the fork stands on, which the job finds in the full
@@ -208,89 +201,6 @@ node-tests:
     - export PATH="$CI_PROJECT_DIR/.gitlab/scripts/bun/node_modules/@oven/bun-linux-x64/bin:$PATH"
     - make -o build-e2e test-bun test-bun-compile
 
-# publish-npm is the only job on GitLab.com's shared runners, and the group's compute quota pays
-# for it. A release whose npm job cannot run is not cut. COMPUTE_QUOTA_TOKEN is scoped to the
-# compute-quota environment, which only this job names.
-compute-quota:
-  stage: check
-  needs: []
-  interruptible: false
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_PROJECT_PATH == "sakiori-oss/fff"
-  environment:
-    name: compute-quota
-    action: prepare
-  cache: []
-  variables:
-    # publish-npm takes under two minutes; the rest covers a retry.
-    PUBLISH_NPM_MINUTES: "10"
-  script:
-    - .gitlab/scripts/check-compute-quota.sh "$PUBLISH_NPM_MINUTES"
-
-# The contract check runs on the tip first: a release cut after a merge request's pipeline can
-# change the release that pipeline compared with, so release-tag cuts nothing the tip does not
-# mark. git intake creates the tag through GitLab's API with the release bot's GITLAB_TOKEN, so
-# the bot's account is its tagger. The list's Node.js is installed first, without the token in
-# its environment.
-release-tag:
-  extends: .git-intake-bot
-  needs:
-    - job: compute-quota
-  retry: 0
-  resource_group: release-tag
-  variables:
-    SAKIORI_CI_TOOLS: node
-  before_script:
-    - ci_bot_token=${GITLAB_TOKEN:-} && unset GITLAB_TOKEN
-    - !reference [.tools, before_script]
-    - export GITLAB_TOKEN="$ci_bot_token" && unset ci_bot_token
-    - !reference [.git-intake-bot, before_script]
-  script:
-    - git fetch --quiet --no-tags --prune origin '+refs/tags/v*:refs/tags/v*'
-      "+refs/heads/$CI_DEFAULT_BRANCH:refs/remotes/origin/$CI_DEFAULT_BRANCH"
-    - git checkout --quiet --detach "origin/$CI_DEFAULT_BRANCH"
-    - node .gitlab/scripts/contract-check.mjs
-    - git intake release tag
-
-# A release builds nothing before its tag passes the check; the notes are written with it. git
-# intake reads the full history.
-release-check:
-  stage: check
-  needs: []
-  interruptible: false
-  rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
-  variables:
-    GIT_DEPTH: "0"
-  script:
-    - git intake release check
-    - git intake release notes > release-notes.md
-    - cat release-notes.md
-  artifacts:
-    paths:
-      - release-notes.md
-    expire_in: 30 days
-
-# The version of every build and package: RELEASE_VERSION, the tag's x.y.z or a rehearsal's
-# <x.y.z>-rehearsal.<YYYYMMDD>, and RELEASE_UPSTREAM, the upstream release it carries.
-release-version:
-  stage: check
-  needs:
-    - job: release-check
-      optional: true
-  interruptible: false
-  rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
-    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
-  variables:
-    GIT_DEPTH: "0"
-  script:
-    - git intake release version --dotenv > release.env
-    - cat release.env
-  artifacts:
-    reports:
-      dotenv: release.env
-
 # Each build leaves the native files of its platform package in native/ and, for musl and
 # darwin, the fff-mcp archive in dist/ (build-release.sh). cargo-zigbuild is the image's.
 .build-linux:
@@ -305,7 +215,7 @@ release-version:
           - x86_64-unknown-linux-gnu
           - aarch64-unknown-linux-gnu
   script:
-    - if [ -n "${RELEASE_VERSION:-}" ]; then .gitlab/scripts/stamp-version.sh "$RELEASE_VERSION+$RELEASE_UPSTREAM"; fi
+    - .gitlab/scripts/stamp-version.sh
     - .gitlab/scripts/build-release.sh "$TARGET"
   artifacts:
     paths:
@@ -313,17 +223,20 @@ release-version:
       - native/
     expire_in: 30 days
 
-# A merge request that can change the build builds every Linux target with the committed
-# version, so a release never meets a broken build for the first time. kache keys a crate on the
-# environment values its code reads, so fff-service's build identity (FFF_SERVICE_BUILD_ID, set
-# by its build script from the commit) misses on every new commit: a restored binary never
-# carries another commit's identity, checked by building two commits that differ only in it.
+# A merge request that can change the build builds every Linux target, so a release never meets a
+# broken build for the first time. kache keys a crate on the environment values its code reads, so
+# fff-service's build identity (FFF_SERVICE_BUILD_ID, set by its build script from the commit)
+# misses on every new commit: a restored binary never carries another commit's identity, checked by
+# building two commits that differ only in it.
 check-build-linux:
   extends:
     - .build-linux
     - .kache
   needs: []
   rules:
+    # The release merge request's builds are build-linux's.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "cutwater/release"
+      when: never
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
         paths:
@@ -346,17 +259,30 @@ check-build-linux:
       - .cargo/registry/index
       - .cargo/registry/cache
 
-# A release build depends on the tag's commit and the flow's image only, so it restores no cache.
-# It does not compile through kache either: kache would serve the dependencies, which take under
-# a minute of its eight, and the workspace's own crates, which take the rest, are compiled anew.
-build-linux:
-  extends: .build-linux
-  needs:
-    - job: release-version
+# The jobs that make a release's files, in the release merge request's pipeline, where cutwater-goal
+# takes them, and in the release commit's, where cutwater-publish does. The first line of their
+# script ends them in a push that changes .cutwater/versions.toml and releases nothing. The release
+# merge request has them where both its branches are protected and the project lets such a pipeline
+# use protected runners, as the macOS runner takes no other.
+.release-files:
   interruptible: false
   rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
-    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "cutwater/release" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && $CI_PROJECT_PATH == "sakiori-oss/fff" && $CI_MERGE_REQUEST_SOURCE_BRANCH_PROTECTED == "true" && $CI_MERGE_REQUEST_TARGET_BRANCH_PROTECTED == "true"
+    - !reference [.cutwater-release, rules]
+
+# A release build depends on the commit and the flow's image only, so it restores no cache. It does
+# not compile through kache either: kache would serve the dependencies, which take under a minute
+# of its eight, and the workspace's own crates, which take the rest, are compiled anew.
+build-linux:
+  extends:
+    - .build-linux
+    - .release-files
+  needs:
+    - job: cutwater-released
+      optional: true
+  script:
+    - !reference [.cutwater-release, script]
+    - !reference [.build-linux, script]
   cache: []
 
 # Jobs of the macOS runner. Each runs in a virtual machine cloned from MACOS_IMAGE and deleted
@@ -382,13 +308,13 @@ build-linux:
     - cargo --version
 
 build-darwin:
-  extends: .macos
+  extends:
+    - .macos
+    - .release-files
   stage: build
   needs:
-    - job: release-version
-  rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
-    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
+    - job: cutwater-released
+      optional: true
   timeout: 1h
   parallel:
     matrix:
@@ -396,23 +322,46 @@ build-darwin:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
   script:
-    - .gitlab/scripts/stamp-version.sh "$RELEASE_VERSION+$RELEASE_UPSTREAM"
-    - .gitlab/scripts/build-release.sh "$TARGET"
+    - !reference [.cutwater-release, script]
+    - !reference [.build-linux, script]
+  artifacts: !reference [.build-linux, artifacts]
+
+# The npm packages, ready to pack: their native files, the Node package's compiled code and LICENSE.
+# The tools that compile it run here, in a job without credentials, and cutwater-goal and
+# cutwater-publish take the packages' files as they are.
+stage-npm:
+  extends: .release-files
+  stage: pack
+  image: $NODE_IMAGE
+  needs:
+    - job: cutwater-released
+      optional: true
+    - job: build-linux
+      artifacts: true
+    - job: build-darwin
+      artifacts: true
+  cache: []
+  script:
+    - !reference [.cutwater-release, script]
+    - .gitlab/scripts/stage-npm.sh
   artifacts:
     paths:
-      - dist/
-      - native/
+      - packages/fff-node/package.json
+      - packages/fff-node/LICENSE
+      - packages/fff-node/dist/
+      - packages/fff-bin-*/LICENSE
+      - packages/fff-bin-*/fff-mcp
+      - packages/fff-bin-*/libfff_c.*
     expire_in: 30 days
 
-# The full native suite with FSEvents, no polling and no skips, and the Node package's tests,
-# for every push to main, rehearsal and release; a release publishes nothing before it passes.
+# The full native suite with FSEvents, no polling and no skips, and the Node package's tests, for
+# every push to main; a release publishes nothing before it passes.
 macos-tests:
   extends: .macos
   stage: check
   needs: []
   rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
-    - if: $CI_PIPELINE_SOURCE =~ /^(push|web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push" && $CI_PROJECT_PATH == "sakiori-oss/fff"
   timeout: 2h
   script:
     - make test-rust
@@ -420,137 +369,22 @@ macos-tests:
     - (cd packages && npm ci --workspace fff-node --ignore-scripts --no-audit --no-fund)
     - make test-node
 
-# The npm tarballs of @sakiori/fff-node and its six platform packages.
-pack-npm:
-  stage: pack
+# The first half of a publication, for every package: npm exchanges the job's ID token for a token
+# of the package, which the job throws away. It has what cutwater-publish publishes with: the ID
+# tokens of cutwater's component, the environment and a shared runner.
+npm-trust:
+  extends: .cutwater-npm-trusted-publishing
+  stage: check
+  needs: []
   image: $NODE_IMAGE
-  needs:
-    - job: build-linux
-      artifacts: true
-    - job: build-darwin
-      artifacts: true
-    - job: release-version
-  interruptible: false
-  rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
-    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
-  script:
-    - .gitlab/scripts/pack-npm.sh
-  artifacts:
-    paths:
-      - dist-npm/
-    expire_in: 30 days
-
-# The only job besides publish-npm that holds an ID token for Sigstore; it runs no build code.
-# cosign is the image's.
-sign:
-  stage: sign
-  needs:
-    - job: build-linux
-      artifacts: true
-    - job: build-darwin
-      artifacts: true
-  interruptible: false
-  retry: 0
-  rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
-  id_tokens:
-    SIGSTORE_ID_TOKEN:
-      aud: sigstore
-  script:
-    - .gitlab/scripts/sign.sh
-  artifacts:
-    paths:
-      - dist/
-    expire_in: 30 days
-
-.npm:
-  stage: publish
-  image: $NODE_IMAGE
-  interruptible: false
-  script:
-    - npm --version
-    - node .gitlab/scripts/publish-npm.mjs $PUBLISH_NPM_FLAGS
-
-# npm publishes with trusted publishing, which works only on GitLab.com's shared runners, and
-# with provenance; NPM_TOKEN, scoped to the npm environment, exists only for a first publish.
-# One release publishes at a time: the npm packages, the registry files, then the Release.
-publish-npm:
-  extends: .npm
   tags:
     - saas-linux-small-amd64
-  needs:
-    - job: pack-npm
-      artifacts: true
-    - job: release-version
-    - job: macos-tests
-      artifacts: false
-    - job: sign
-      artifacts: false
   retry: 0
+  cache: []
   rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
   environment:
     name: npm
     action: prepare
-  resource_group: release-publish
-  id_tokens:
-    NPM_ID_TOKEN:
-      aud: npm:registry.npmjs.org
-    SIGSTORE_ID_TOKEN:
-      aud: sigstore
-  variables:
-    PUBLISH_NPM_FLAGS: ""
-
-# A rehearsal reports per package whether a release would publish or skip it, and fails where
-# a release's publish would.
-rehearse-npm:
-  extends: .npm
-  needs:
-    - job: pack-npm
-      artifacts: true
-    - job: release-version
-    - job: macos-tests
-      artifacts: false
-  rules:
-    - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $CI_PROJECT_PATH == "sakiori-oss/fff"
-  variables:
-    PUBLISH_NPM_FLAGS: --check
-
-# jq is the image's.
-publish:
-  stage: publish
-  needs:
-    - job: sign
-      artifacts: true
-    - job: publish-npm
-      artifacts: false
-    - job: macos-tests
-      artifacts: false
-  interruptible: false
-  retry: 0
-  rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
-  resource_group: release-publish
   script:
-    - .gitlab/scripts/publish.sh
-  artifacts:
-    paths:
-      - release-links.json
-    expire_in: 30 days
-
-# The last job: the release is published once its GitLab Release exists.
-release:
-  stage: release
-  needs:
-    - job: release-check
-      artifacts: true
-    - job: publish
-      artifacts: true
-  interruptible: false
-  retry: 0
-  rules:
-    - if: $CI_COMMIT_TAG && $CI_PROJECT_PATH == "sakiori-oss/fff"
-  resource_group: release-publish
-  script:
-    - .gitlab/scripts/release.sh
+    - node .gitlab/scripts/npm-trust.mjs

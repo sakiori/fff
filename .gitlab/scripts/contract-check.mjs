@@ -1,24 +1,17 @@
-// Fails when the change the commits since the previous release mark is smaller than the change of
-// @sakiori/fff-node's contract since then, for the commit a merge request lands or else HEAD.
-//   node .gitlab/scripts/contract-check.mjs   (CUSTOM.md, npm versions)
+// Fails when the release that the changesets lead to is smaller than the change of
+// @sakiori/fff-node's contract since the last release. A repository check of cutwater
+// (.cutwater/config.toml; CUSTOM.md, npm versions), which writes the units and the planned releases
+// to its standard input.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { landedTitle } from "./mr-title.mjs";
 
+const UNIT = "@sakiori/fff-node";
 const REPORT = "packages/fff-node/etc/fff-node.api.md";
 const MANIFEST = "packages/fff-node/package.json";
+const VERSIONS = ".cutwater/versions.toml";
 const FIELDS = ["exports", "engines", "os", "cpu"];
 const RANK = { patch: 1, minor: 2, major: 3 };
-const UPDATE_BRANCH = "git-intake/update";
-const IDENTITY = {
-  GIT_AUTHOR_NAME: "contract-check",
-  GIT_AUTHOR_EMAIL: "contract-check@invalid",
-  GIT_COMMITTER_NAME: "contract-check",
-  GIT_COMMITTER_EMAIL: "contract-check@invalid",
-};
 
 class Failure extends Error {}
 
@@ -56,172 +49,82 @@ export function needed(diff) {
   return diff.added.length > 0 || diff.fields.length > 0 ? "minor" : null;
 }
 
-// How to mark a change in each way a commit reaches main: a squashed merge request, git intake's
-// update, another merge request that lands unsquashed, and the tip that release-tag cuts.
-const ADVICE = {
-  squash: {
-    major: "Mark the breaking change in the merge request: `!` before the title's colon (`feat!: …`) or a `BREAKING CHANGE: <what breaks>` footer at the end of its description.",
-    minor: "Title the merge request as a feature: `feat: …`.",
-  },
-  update: {
-    major: "Push a commit on top of the update's merges that marks the breaking change: `!` before its colon (`feat(node)!: …`) or a `BREAKING CHANGE: <what breaks>` footer.",
-    minor: "Push a commit on top of the update's merges that marks the addition: `feat(node): …`.",
-  },
-  "merge-request": {
-    major: "Push a commit to the merge request that marks the breaking change, `!` before its colon (`feat(node)!: …`) or a `BREAKING CHANGE: <what breaks>` footer, or tick Squash commits and mark it in the title or description.",
-    minor: "Push a commit to the merge request that marks the addition, `feat(node): …`, or tick Squash commits and title the merge request `feat: …`.",
-  },
-  tip: {
-    major: "release-tag cuts no release before main marks the change: land a merge request that marks it breaking, `!` before its title's colon (`feat!: …`) or a `BREAKING CHANGE: <what breaks>` footer in its description.",
-    minor: "release-tag cuts no release before main marks the change: land a merge request titled as a feature, `feat: …`.",
-  },
-};
-
-// Null when the commits' change covers the contract's, otherwise why not and how to mark it.
-export function verdict({ previous, bump, diff, mode }) {
+// Null when the release covers the contract's change, otherwise why not and what to do.
+export function verdict({ previous, bump, diff }) {
   const need = needed(diff);
   if ((RANK[bump] ?? 0) >= (RANK[need] ?? 0)) return null;
-  const asked = bump ? `a ${bump} change` : "no release";
   const lines = [];
   if (diff.removed.length > 0) {
-    lines.push(`The contract of @sakiori/fff-node lacks declarations of ${previous}'s, removed or changed:`);
+    lines.push(`The contract of ${UNIT} lacks declarations of ${previous}'s, removed or changed:`);
     lines.push(...diff.removed.map((key) => `  - ${key}`));
   }
   if (diff.added.length > 0) {
-    lines.push(`The contract of @sakiori/fff-node adds declarations to ${previous}'s:`);
+    lines.push(`The contract of ${UNIT} adds declarations to ${previous}'s:`);
     lines.push(...diff.added.map((key) => `  + ${key}`));
   }
   if (diff.fields.length > 0) lines.push(`The manifest's ${diff.fields.join(", ")} differ from ${previous}'s.`);
   lines.push(
-    need === "major"
-      ? `That needs a major change, but the commits since ${previous} ask for ${asked}.`
-      : `That needs at least a minor change, but the commits since ${previous} ask for ${asked}.`,
+    `That needs ${need === "major" ? "a major" : "at least a minor"} release, but the changesets lead to ${bump ? `a ${bump} one` : "none"}.`,
+    `Add a changeset that says what changes for the package's users: cutwater add --unit ${UNIT}:${need} --message "…".`,
   );
-  lines.push(ADVICE[mode][need]);
   return lines.join("\n");
 }
 
-export async function main({ env = process.env, cwd = process.cwd(), log = console.log } = {}) {
-  const git = (args, options = {}) =>
-    execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], ...options }).trim();
-  const has = (spec) => {
+// The change from one plain version to a higher one.
+export function bumpOf(current, next) {
+  const [a, b] = [current, next].map((version) => version.split("."));
+  if (a[0] !== b[0]) return "major";
+  return a[1] !== b[1] ? "minor" : "patch";
+}
+
+export function main({ input, cwd = process.cwd(), log = console.log }) {
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const attempt = (...args) => {
     try {
-      git(["cat-file", "-e", spec]);
-      return true;
+      return git(...args);
     } catch {
-      return false;
+      return "";
     }
   };
 
-  const squash = env.CI_MERGE_REQUEST_SQUASH_ON_MERGE === "true";
-  const mode = squash
-    ? "squash"
-    : !env.CI_MERGE_REQUEST_IID
-      ? "tip"
-      : env.CI_MERGE_REQUEST_SOURCE_BRANCH_NAME === UPDATE_BRANCH
-        ? "update"
-        : "merge-request";
-  let commit;
-  if (squash) {
-    const title = landedTitle(env.CI_MERGE_REQUEST_TITLE ?? "");
-    if (!title) fail("CI_MERGE_REQUEST_TITLE is not set; a squashed merge request lands with its title.");
-    const description = (await mergeRequestDescription(env)).replace(/\r\n/g, "\n").trim();
-    const target = `origin/${env.CI_MERGE_REQUEST_TARGET_BRANCH_NAME || "main"}`;
-    if (!has(`${target}^{commit}`)) fail(`${target} is not in the clone; fetch the merge request's target branch.`);
-    const base = git(["merge-base", "HEAD", target]);
-    commit = git(["commit-tree", "HEAD^{tree}", "-p", base, "-F", "-"], {
-      input: description ? `${title}\n\n${description}\n` : `${title}\n`,
-      env: { ...env, ...IDENTITY },
-    });
-  } else {
-    commit = git(["rev-parse", "HEAD^{commit}"]);
-  }
+  // In `goal` the manifest holds the next version already, so the planned release names the last one.
+  const release = input.plan.releases.find((planned) => planned.unit === UNIT);
+  const version = release ? release.current : input.units.find((unit) => unit.name === UNIT)?.released;
+  if (!version) fail(`cutwater names no released version of ${UNIT}.`);
+  const bump = release ? bumpOf(version, release.next) : null;
 
-  const { previous, bump } = intake(commit, git, env);
-  if (previous === null) {
-    log("No release precedes the landed commit; there is no contract to compare with.");
-    return;
-  }
-  if (!has(`${previous}^{commit}`)) {
-    fail(`The release ${previous} is not in the clone; fetch the release tags (git fetch origin '+refs/tags/v*:refs/tags/v*').`);
-  }
-  if (!has(`${previous}:${REPORT}`)) {
-    log(`${previous} has no API report; there is no contract to compare with.`);
-    return;
-  }
-  if (!has(`${commit}:${REPORT}`)) fail(`The landed commit has no ${REPORT}; run make node-api.`);
-  const contract = (rev) => ({
-    report: git(["show", `${rev}:${REPORT}`]),
-    manifest: has(`${rev}:${MANIFEST}`) ? JSON.parse(git(["show", `${rev}:${MANIFEST}`])) : {},
-  });
-  const diff = compare(contract(previous), contract(commit));
-  const problem = verdict({ previous, bump, diff, mode });
+  // The last release's commit: its tag's, or, until the release's own pipeline has tagged it, the
+  // commit that wrote its version into the manifest. That is the oldest one the search finds: in the
+  // merge request of the next release, the newest takes the version out again.
+  const previous = `v${version}`;
+  const tag = `refs/tags/${previous}`;
+  if (!attempt("rev-parse", "--verify", "--quiet", tag)) attempt("fetch", "--quiet", "--no-tags", "origin", `${tag}:${tag}`);
+  const commit =
+    attempt("rev-parse", "--verify", "--quiet", `${tag}^{commit}`) ||
+    attempt("log", "--format=%H", `-S"${UNIT}" = { version = "${version}", tag =`, "--", VERSIONS).split("\n").at(-1);
+  if (!commit) fail(`The clone holds neither the tag ${previous} nor the commit that released it; it needs the full history.`);
+
+  const diff = compare(
+    { report: git("show", `${commit}:${REPORT}`), manifest: JSON.parse(git("show", `${commit}:${MANIFEST}`)) },
+    { report: readFileSync(`${cwd}/${REPORT}`, "utf8"), manifest: JSON.parse(readFileSync(`${cwd}/${MANIFEST}`, "utf8")) },
+  );
+  const problem = verdict({ previous, bump, diff });
   if (problem) fail(problem);
   const need = needed(diff);
   log(
     need
-      ? `The contract changed since ${previous} by a ${need} change; the commits ask for a ${bump} change, which covers it.`
+      ? `The contract changed since ${previous} by a ${need} change; the changesets lead to a ${bump} release, which covers it.`
       : `The contract is the one ${previous} released.`,
   );
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   try {
-    await main();
+    main({ input: JSON.parse(readFileSync(0, "utf8")) });
   } catch (error) {
     console.error(error instanceof Failure ? error.message : error);
     process.exitCode = 1;
   }
-}
-
-// git intake's previous release and next change for the commit, run in a worktree checked out at it.
-function intake(commit, git, env) {
-  const dir = mkdtempSync(join(tmpdir(), "contract-check-"));
-  const tree = join(dir, "tree");
-  try {
-    removeStaleTrees(git);
-    git(["worktree", "add", "--detach", "--quiet", tree, commit]);
-    // Without a tag, git intake versions the checked-out commit.
-    const { CI_COMMIT_TAG: _, ...untagged } = env;
-    let output;
-    try {
-      output = execFileSync("git", ["intake", "release", "version", "--json"], {
-        cwd: tree,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "inherit"],
-        env: untagged,
-      });
-    } catch {
-      fail("git intake release version failed on the landed commit.");
-    }
-    let answer;
-    try {
-      answer = JSON.parse(output);
-    } catch {}
-    if (typeof answer !== "object" || answer === null) {
-      fail(`git intake release version --json wrote no JSON object: ${output.trim().slice(0, 500)}`);
-    }
-    if (!("previous" in answer) || !("bump" in answer)) {
-      fail("git intake release version --json reports no previous release or change; the check needs git intake 0.5.3 or later.");
-    }
-    if (answer.previous !== null && typeof answer.previous !== "string") fail(`git intake reports the previous release ${JSON.stringify(answer.previous)}.`);
-    if (answer.bump !== null && !(answer.bump in RANK)) fail(`git intake reports the change ${JSON.stringify(answer.bump)}.`);
-    return answer;
-  } finally {
-    try {
-      git(["worktree", "remove", "--force", tree]);
-    } catch {}
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-// The merge request's description; GitLab truncates the variable, so a long one comes from the API.
-async function mergeRequestDescription(env) {
-  if (env.CI_MERGE_REQUEST_DESCRIPTION_IS_TRUNCATED !== "true") return env.CI_MERGE_REQUEST_DESCRIPTION ?? "";
-  const url = `${env.CI_API_V4_URL}/projects/${env.CI_PROJECT_ID}/merge_requests/${env.CI_MERGE_REQUEST_IID}`;
-  const response = await fetch(url, { headers: { accept: "application/json" } });
-  if (!response.ok) fail(`The description is truncated, and GET ${url} answered ${response.status}.`);
-  return (await response.json()).description ?? "";
 }
 
 // Groups lines into statements that end where their brackets balance.
@@ -285,15 +188,4 @@ function brackets(line) {
 
 function normalize(text) {
   return text.replace(/\s+/g, " ").trim();
-}
-
-// Drops the registrations of this check's own trees whose job was killed, and no other.
-function removeStaleTrees(git) {
-  for (const line of git(["worktree", "list", "--porcelain"]).split("\n")) {
-    if (!line.startsWith("worktree ")) continue;
-    const path = line.slice("worktree ".length);
-    if (basename(path) === "tree" && basename(dirname(path)).startsWith("contract-check-") && !existsSync(path)) {
-      git(["worktree", "remove", "--force", path]);
-    }
-  }
 }

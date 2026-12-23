@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, describe, test } from "node:test";
-import { compare, declarations, main, needed, verdict } from "../contract-check.mjs";
+import { bumpOf, compare, declarations, main, needed, verdict } from "../contract-check.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "contract-check-test-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -91,68 +91,46 @@ describe("verdict", () => {
   const added = { removed: [], added: ["export function more(): void;"], fields: [] };
   const removed = { removed: ["export function gone(): void;"], added: [], fields: [] };
 
-  test("a change the commits cover passes", () => {
-    assert.equal(verdict({ previous: "v1.2.0", bump: "minor", diff: added, mode: "squash" }), null);
-    assert.equal(verdict({ previous: "v1.2.0", bump: "major", diff: removed, mode: "squash" }), null);
-    assert.equal(verdict({ previous: "v1.2.0", bump: null, diff: { removed: [], added: [], fields: [] }, mode: "squash" }), null);
+  test("a change the release covers passes", () => {
+    assert.equal(verdict({ previous: "v1.2.0", bump: "minor", diff: added }), null);
+    assert.equal(verdict({ previous: "v1.2.0", bump: "major", diff: removed }), null);
+    assert.equal(verdict({ previous: "v1.2.0", bump: null, diff: { removed: [], added: [], fields: [] } }), null);
   });
 
-  test("an addition under a fix asks for feat", () => {
-    const message = verdict({ previous: "v1.2.0", bump: "patch", diff: added, mode: "squash" });
+  test("an addition under a patch asks for a minor changeset", () => {
+    const message = verdict({ previous: "v1.2.0", bump: "patch", diff: added });
     assert.match(message, /adds declarations to v1\.2\.0's:\n {2}\+ export function more\(\): void;/);
-    assert.match(message, /needs at least a minor change, but the commits since v1\.2\.0 ask for a patch change/);
-    assert.match(message, /`feat: …`/);
+    assert.match(message, /needs at least a minor release, but the changesets lead to a patch one/);
+    assert.match(message, /cutwater add --unit @sakiori\/fff-node:minor/);
   });
 
-  test("an addition that asks for no release says so", () => {
-    assert.match(verdict({ previous: "v1.2.0", bump: null, diff: added, mode: "squash" }), /ask for no release/);
+  test("an addition without a release says so", () => {
+    assert.match(verdict({ previous: "v1.2.0", bump: null, diff: added }), /the changesets lead to none/);
   });
 
-  test("a removal without a breaking change asks for ! or BREAKING CHANGE", () => {
-    const message = verdict({ previous: "v1.2.0", bump: "minor", diff: removed, mode: "squash" });
+  test("a removal asks for a major changeset", () => {
+    const message = verdict({ previous: "v1.2.0", bump: "minor", diff: removed });
     assert.match(message, /lacks declarations of v1\.2\.0's, removed or changed:\n {2}- export function gone\(\): void;/);
-    assert.match(message, /needs a major change/);
-    assert.match(message, /`feat!: …`.*`BREAKING CHANGE: <what breaks>` footer at the end of its description/);
+    assert.match(message, /needs a major release, but the changesets lead to a minor one/);
+    assert.match(message, /cutwater add --unit @sakiori\/fff-node:major/);
   });
+});
 
-  test("an update asks for a commit on top of its merges", () => {
-    assert.match(verdict({ previous: "v1.2.0", bump: "patch", diff: added, mode: "update" }), /commit on top of the update's merges .*`feat\(node\): …`/);
-    assert.match(verdict({ previous: "v1.2.0", bump: "minor", diff: removed, mode: "update" }), /commit on top of the update's merges .*`feat\(node\)!: …`/);
-  });
-
-  test("another unsquashed merge request asks for a marking commit or squashing", () => {
-    const message = verdict({ previous: "v1.2.0", bump: "patch", diff: added, mode: "merge-request" });
-    assert.match(message, /Push a commit to the merge request .*`feat\(node\): …`, or tick Squash commits/);
-    assert.doesNotMatch(message, /update's merges/);
-  });
-
-  test("the tip release-tag would cut names the merge request to land", () => {
-    assert.match(verdict({ previous: "v1.2.0", bump: "minor", diff: removed, mode: "tip" }), /release-tag cuts no release before main marks the change/);
-  });
+test("bumpOf names the part that rises", () => {
+  assert.equal(bumpOf("1.1.1", "1.1.2"), "patch");
+  assert.equal(bumpOf("1.1.1", "1.2.0"), "minor");
+  assert.equal(bumpOf("1.9.1", "2.0.0"), "major");
 });
 
 describe("main", () => {
   let dir;
-  let base;
-  let calls;
 
-  // A repository whose v1.0.0 has a report with one function, and a branch off main.
+  // A repository whose v1.0.0 has a report with one function.
   beforeEach(() => {
     dir = mkdtempSync(join(root, "repo-"));
     git("init", "--quiet", "--initial-branch=main");
-    write("README", "dated\n");
-    commit("chore: start");
-    git("tag", "v0.11.1-sakiori.20261101.1");
-    write("packages/fff-node/etc/fff-node.api.md", report("export function a(): void;\n"));
-    write("packages/fff-node/package.json", JSON.stringify(MANIFEST));
-    commit("feat: report");
+    release("1.0.0", "export function a(): void;\n");
     git("tag", "v1.0.0");
-    write("README", "main\n");
-    commit("docs: main moves on");
-    base = git("rev-parse", "HEAD");
-    git("update-ref", "refs/remotes/origin/main", base);
-    git("switch", "--quiet", "-c", "feature");
-    calls = join(dir, "..", `${dir.split("/").pop()}.calls`);
   });
 
   function git(...args) {
@@ -166,94 +144,58 @@ describe("main", () => {
     git("add", "-A");
     git("commit", "--quiet", "-m", message);
   }
-
-  // Runs the check with a git-intake that answers `answer` and records the commit it ran on.
-  async function check(answer, extra = {}) {
-    const bin = join(dir, "..", `${dir.split("/").pop()}.bin`);
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(
-      join(bin, "git-intake"),
-      `#!/bin/sh\n{ echo "$*"; git rev-parse HEAD; git log -1 --format='%P%n%B'; } > "${calls}"\nprintf '%s\\n' '${typeof answer === "string" ? answer : JSON.stringify(answer)}'\n`,
-    );
-    chmodSync(join(bin, "git-intake"), 0o755);
+  function release(version, declared) {
+    write("packages/fff-node/etc/fff-node.api.md", report(declared));
+    write("packages/fff-node/package.json", JSON.stringify(MANIFEST));
+    write(".cutwater/versions.toml", `[units]\n"@sakiori/fff-node" = { version = "${version}", tag = "v${version}" }\n`);
+    commit("Release");
+  }
+  // Runs the check with the input cutwater writes for a unit released at `current`, and `next`,
+  // where the changesets lead to a release.
+  function check(current, next) {
     const lines = [];
-    // The pipeline's own CI_ variables would change how the check lands the commit.
-    const outside = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("CI_")));
-    const env = { ...outside, ...IDENTITY, PATH: `${bin}:${process.env.PATH}`, CI_MERGE_REQUEST_TARGET_BRANCH_NAME: "main", ...extra };
-    await main({ env, cwd: dir, log: (line) => lines.push(line) });
+    const unit = "@sakiori/fff-node";
+    const releases = next ? [{ unit: "fff-mcp", current, next }, { unit, adapter: "npm", current, next }] : [];
+    main({ input: { step: "check", units: [{ name: unit, released: current }], plan: { releases } }, cwd: dir, log: (line) => lines.push(line) });
     return lines.join("\n");
   }
 
-  const squash = (title, description = "") => ({
-    CI_MERGE_REQUEST_SQUASH_ON_MERGE: "true",
-    CI_MERGE_REQUEST_TITLE: title,
-    CI_MERGE_REQUEST_DESCRIPTION: description,
-  });
-
-  test("a squashed merge request lands its title and description on the merge base", async () => {
+  test("a change the release covers passes, and a smaller release fails", () => {
     write("packages/fff-node/etc/fff-node.api.md", report("export function a(): void;\n\nexport function b(): void;\n"));
-    commit("wip");
-    write("notes", "more\n");
-    commit("wip again");
-    const head = git("rev-parse", "HEAD");
-    git("update-ref", "refs/remotes/origin/main", git("commit-tree", `${base}^{tree}`, "-p", base, "-m", "fix: elsewhere"));
-    await assert.rejects(check({ previous: "v1.0.0", bump: "patch" }, squash("fix: b", "Adds b.\r\n")), /`feat: …`/);
-    const [args, landed, parent, ...message] = readFileSync(calls, "utf8").trim().split("\n");
-    assert.equal(args, "release version --json");
-    assert.notEqual(landed, head);
-    assert.equal(parent, base);
-    assert.equal(message.join("\n"), "fix: b\n\nAdds b.");
-    assert.equal(execFileSync("git", ["rev-parse", `${landed}^{tree}`], { cwd: dir, encoding: "utf8" }).trim(), git("rev-parse", "HEAD^{tree}"));
-    assert.equal(git("worktree", "list").split("\n").length, 1);
+    assert.match(check("1.0.0", "1.1.0"), /by a minor change; the changesets lead to a minor release/);
+    assert.throws(() => check("1.0.0", "1.0.1"), /lead to a patch one/);
+    assert.throws(() => check("1.0.0"), /lead to none/);
   });
 
-  test("a change the commits cover passes", async () => {
+  test("a declaration added and removed again before a release needs nothing", () => {
     write("packages/fff-node/etc/fff-node.api.md", report("export function a(): void;\n\nexport function b(): void;\n"));
-    commit("feat: b");
-    assert.match(await check({ previous: "v1.0.0", bump: "minor" }, squash("feat: b")), /by a minor change; the commits ask for a minor change/);
-  });
-
-  test("a merge request that lands unsquashed lands its head", async () => {
-    write("packages/fff-node/etc/fff-node.api.md", report("export function b(): void;\n"));
-    commit("sync(fff): merge");
-    const update = { CI_MERGE_REQUEST_IID: "7", CI_MERGE_REQUEST_SOURCE_BRANCH_NAME: "git-intake/update" };
-    await assert.rejects(check({ previous: "v1.0.0", bump: "minor" }, update), /lacks declarations[\s\S]*commit on top of the update's merges/);
-    assert.equal(readFileSync(calls, "utf8").split("\n")[1], git("rev-parse", "HEAD"));
-    const other = { CI_MERGE_REQUEST_IID: "8", CI_MERGE_REQUEST_SOURCE_BRANCH_NAME: "fix/thing" };
-    await assert.rejects(check({ previous: "v1.0.0", bump: "minor" }, other), /Push a commit to the merge request/);
-    await assert.rejects(check({ previous: "v1.0.0", bump: "minor" }), /release-tag cuts no release/);
-  });
-
-  test("a draft prefix is not part of the landed title", async () => {
-    await check({ previous: null, bump: "minor" }, squash("Draft: feat: b"));
-    assert.equal(readFileSync(calls, "utf8").trim().split("\n").slice(3).join("\n"), "feat: b");
-  });
-
-  test("output of git intake that is no JSON is refused", async () => {
-    await assert.rejects(check("not json"), /git intake release version --json wrote no JSON object: not json/);
-  });
-
-  test("a declaration added and removed again before a release needs nothing", async () => {
-    write("packages/fff-node/etc/fff-node.api.md", report("export function a(): void;\n\nexport function b(): void;\n"));
-    commit("feat: b");
+    commit("b");
     write("packages/fff-node/etc/fff-node.api.md", report("export function a(): void;\n"));
-    commit("fix: no b after all");
-    assert.match(await check({ previous: "v1.0.0", bump: "patch" }, squash("fix: no b after all")), /is the one v1\.0\.0 released/);
+    assert.match(check("1.0.0"), /is the one v1\.0\.0 released/);
   });
 
-  test("no previous release, or one without a report, compares nothing", async () => {
-    assert.match(await check({ previous: null, bump: "patch" }), /No release precedes/);
-    write("packages/fff-node/etc/fff-node.api.md", report("export function b(): void;\n"));
-    commit("fix: b");
-    assert.match(await check({ previous: "v0.11.1-sakiori.20261101.1", bump: "patch" }), /has no API report/);
+  test("a release that is not tagged yet is compared at the commit that made it", () => {
+    release("1.1.0", "export function a(): void;\n\nexport function b(): void;\n");
+    write("README", "later\n");
+    commit("docs: later");
+    assert.match(check("1.1.0"), /is the one v1\.1\.0 released/);
+    write("packages/fff-node/etc/fff-node.api.md", report("export function a(): void;\n"));
+    assert.throws(() => check("1.1.0", "1.1.1"), /lacks declarations of v1\.1\.0's/);
+    // The merge request of the next release has taken the version out of the manifest again.
+    release("1.1.1", "export function a(): void;\n");
+    assert.throws(() => check("1.1.0", "1.1.1"), /lacks declarations of v1\.1\.0's/);
   });
 
-  test("a git intake without the previous release and change is refused", async () => {
-    await assert.rejects(check({ version: "1.0.1-rehearsal.20261109" }), /needs git intake 0\.5\.3 or later/);
+  test("a tag the clone lacks is fetched from origin", () => {
+    const clone = join(root, "clone");
+    git("clone", "--quiet", "--no-tags", dir, clone);
+    dir = clone;
+    assert.match(check("1.0.0"), /is the one v1\.0\.0 released/);
+    assert.equal(git("tag"), "v1.0.0");
   });
 
-  test("a previous release missing from the clone is refused", async () => {
-    await assert.rejects(check({ previous: "v1.1.0", bump: "patch" }), /fetch the release tags/);
+  test("a release that the clone knows nothing of is refused", () => {
+    assert.throws(() => check("1.3.0"), /neither the tag v1\.3\.0 nor the commit/);
   });
 });
 

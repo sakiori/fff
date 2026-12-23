@@ -19,7 +19,6 @@ crates/fff-notify-debouncer-full/
 packages/fff-bun/glob-bench-bin
 
 dist/
-/dist-npm/
 /native/
 
 # CI keeps CARGO_HOME inside the project
@@ -35,6 +34,9 @@ scripts/benchmark-results/
 packages/fff-node/bin/
 packages/fff-bin-*/fff-mcp
 packages/fff-bin-*/fff-mcp.exe
+# Copied into the npm packages for a release (.gitlab/scripts/stage-npm.sh)
+packages/fff-node/LICENSE
+packages/fff-bin-*/LICENSE
 
 # Instruments traces
 *.trace/
