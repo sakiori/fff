@@ -286,6 +286,9 @@ there proves nothing. For each upstream commit that touches them:
     with HEAD, and what is watched for a repository is taken back with it.
     `logs/HEAD` stands for no change: git writes it before the ref moves, and
     not at all for some changes.
+  - Whatever makes a repository known, a walk or a change of its git state, has
+    it watched and then announced (`WatchRepositories`): the next to meet it
+    takes it for watched, and its watch of before may be taken back by then.
   - A rename's two names may come in batches of their own, or behind an older
     event of the file, and nothing waits for them. Where the platform does not
     pair them, on macOS, `other_names.rs` finds the other name by the file's

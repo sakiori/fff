@@ -198,6 +198,13 @@ impl Watches {
     pub(crate) fn request_git_state(&self, change: GitStateChange) -> bool {
         self.send(match change {
             GitStateChange::Repository(work_tree) => WatchTask::NewRepository(work_tree),
+            GitStateChange::Registered(work_tree, git_dir) => {
+                WatchTask::WatchRepositories(vec![Met {
+                    work_tree,
+                    git_dir,
+                    done: None,
+                }])
+            }
             GitStateChange::Head(git_dir, gone) => WatchTask::FollowHead(git_dir, gone),
             GitStateChange::Forgotten => WatchTask::TakeBack,
             GitStateChange::Info(git_dir) => WatchTask::NewGitInfo(git_dir),
@@ -867,7 +874,8 @@ impl WatcherOptions {
 pub(super) enum WatchTask {
     /// A `.git` appeared in this directory, which the walk had already reached.
     NewRepository(PathBuf),
-    /// A walk met these repositories and registered their git dirs.
+    /// A walk met these repositories, or a change of their state told of them, which registered their
+    /// git dirs.
     WatchRepositories(Vec<Met>),
     /// The HEAD of this git dir names another ref, or a directory on the way to its ref appeared,
     /// or went, as the one named did.
@@ -2998,6 +3006,68 @@ mod tests {
             outside.started_again() > before
         });
         assert!(again, "it is not tried again");
+    }
+
+    // A linked worktree goes and comes back. A change in its new git dir is heard before the work
+    // tree is walked again, so the change, not the walk, makes the repository known: its git dir is
+    // watched all the same, and what is staged later is heard.
+    #[test]
+    fn a_worktree_known_from_a_change_of_its_state_is_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        let repo = git2::Repository::init(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "a").unwrap();
+        commit(&repo);
+        let (work_tree, git_dir) = (base.join("wt"), base.join(".git/worktrees/wt"));
+        repo.worktree("wt", &work_tree, None).unwrap();
+        let (picker, watches) = per_directory_picker(&base);
+        let idle = || {
+            let idle = within(Instant::now(), Duration::from_secs(30), || !watches.busy());
+            assert!(idle, "the watcher's thread is still busy");
+        };
+        let watched = || {
+            let paths = watches.watched_paths();
+            paths.iter().any(|(path, _)| *path == git_dir)
+        };
+        let feed = |kind, path: &Path| {
+            let event = Event::new(kind).add_path(path.to_path_buf());
+            picker.feed(None, vec![DebouncedEvent::new(event, Instant::now())]);
+            idle();
+        };
+        idle();
+        assert!(watched());
+
+        // What the streams tell comes from here on in the order the test gives it.
+        UNDELIVERED.lock().push(base.clone());
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::remove_dir_all(&work_tree).unwrap();
+        std::fs::remove_dir_all(&git_dir).unwrap();
+        feed(EventKind::Remove(RemoveKind::Folder), &git_dir);
+        feed(EventKind::Remove(RemoveKind::Folder), &work_tree);
+        assert!(!watched(), "the watch of the old git dir stands");
+
+        let branch = repo.find_reference("refs/heads/wt").unwrap();
+        let mut add = git2::WorktreeAddOptions::new();
+        repo.worktree("wt", &work_tree, Some(add.reference(Some(&branch))))
+            .unwrap();
+        feed(EventKind::Create(CreateKind::File), &git_dir.join("index"));
+        feed(EventKind::Create(CreateKind::Folder), &work_tree);
+        assert!(watched(), "the new git dir is not watched");
+
+        let (sender, heard) = mpsc::channel::<PathBuf>();
+        let _state =
+            picker.subscribe_repository_state(move |root| sender.send(root.to_path_buf()).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        picker.watch_registry().wait_for_dispatch();
+        drain(&heard);
+        UNDELIVERED.lock().retain(|path| *path != base);
+        let linked = git2::Repository::open(&work_tree).unwrap();
+        std::fs::write(work_tree.join("new.txt"), "new").unwrap();
+        let mut index = linked.index().unwrap();
+        index.add_path(Path::new("new.txt")).unwrap();
+        index.write().unwrap();
+        let told = heard.recv_timeout(Duration::from_secs(30));
+        assert_eq!(told.expect("staging is heard"), work_tree);
     }
 
     // An index of `base` that polls, with a watch per directory as on Linux.

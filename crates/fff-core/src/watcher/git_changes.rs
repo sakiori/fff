@@ -103,7 +103,7 @@ pub(crate) fn classify(
                     git.changes.roots.insert(workdir.to_path_buf());
                 }
             } else if !ref_only(path)
-                && let Some(root) = git_state_root(shared, path, &mut git.changes.follow_refs)
+                && let Some(root) = git_state_root(shared, path, &mut git.changes.watches)
                 && git_workdir != Some(root.as_path())
                 && root.starts_with(base_path)
                 && !ignored(&root)
@@ -197,7 +197,7 @@ impl GitChanges {
         for (moved, work_tree) in &self.heads_beside {
             shared.notify_head_beside(moved, work_tree);
         }
-        if (!self.watches.is_empty() || self.resync_refs || self.follow_refs)
+        if (!self.watches.is_empty() || self.resync_refs)
             && let Some(watches) = shared.installed_watches()
         {
             for change in self.watches {
@@ -206,8 +206,6 @@ impl GitChanges {
             if self.resync_refs {
                 watches.refs.renew(self.renewed_refs);
                 watches.send(WatchTask::SyncRefs(Vec::new()));
-            } else if self.follow_refs {
-                watches.send(WatchTask::FollowRefs(None));
             }
         }
     }
@@ -292,14 +290,13 @@ pub(crate) fn announce_git_state(
 }
 
 // What a batch tells of git state: work trees whose state or refs changed, git dirs and heads to
-// watch, and whether the ref watches follow a ref store or git dir the batch registered.
+// watch, and whether the ref watches follow a ref store the batch changed.
 #[derive(Default)]
 pub(crate) struct GitChanges {
     roots: ahash::AHashSet<PathBuf>,
     ref_roots: ahash::AHashSet<PathBuf>,
     watches: Vec<GitStateChange>,
     resync_refs: bool,
-    follow_refs: bool,
     renewed_refs: Vec<PathBuf>,
     // See `RefChanges`.
     heads_beside: ahash::AHashSet<(PathBuf, PathBuf)>,
@@ -308,6 +305,8 @@ pub(crate) struct GitChanges {
 pub(crate) enum GitStateChange {
     // A `.git` appeared in this directory, which the walk had already reached.
     Repository(PathBuf),
+    // A change of its state made this work tree known, with its git dir: no walk watches it any more.
+    Registered(PathBuf, PathBuf),
     // HEAD of this git dir names another ref, or a directory on the way to its ref appeared, or
     // went, as the one named did.
     Head(PathBuf, Option<PathBuf>),
@@ -354,11 +353,11 @@ pub(super) fn is_dotgit_change_affecting_status(changed: &Path, repo: Option<Rep
 }
 
 // The work tree whose state `changed` affects: of a registered git dir, or of the nearest one by
-// shape inside a `.git` directory, as linked worktrees' sit; `registered` is set if it is new.
+// shape inside a `.git` directory, as linked worktrees' sit; a new one is to be watched.
 fn git_state_root(
     picker: &SharedFilePicker,
     changed: &Path,
-    registered: &mut bool,
+    watches: &mut Vec<GitStateChange>,
 ) -> Option<PathBuf> {
     let name = changed.file_name()?.to_str()?;
     if !matches!(
@@ -394,7 +393,12 @@ fn git_state_root(
     } else {
         foreign_work_tree(git_dir)?
     };
-    *registered |= picker.register_git_dir(git_dir, &work_tree);
+    if picker.register_git_dir(git_dir, &work_tree) {
+        watches.push(GitStateChange::Registered(
+            work_tree.clone(),
+            git_dir.to_path_buf(),
+        ));
+    }
     Some(work_tree)
 }
 
