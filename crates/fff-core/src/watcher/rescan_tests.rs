@@ -2383,13 +2383,23 @@ fn a_deletion_and_a_creation_are_no_rename(f: &Fixture, old: &str, new: &str) {
     }
 }
 
-// FAT gives a new file the inode a deleted one freed at once.
+// FAT numbers a file by where its content lies, so a new file can get the inode a deleted one freed.
+// On a full volume it gets no other; with room elsewhere macOS 26 gives it the next one.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_file_with_the_inode_of_a_deleted_one_is_no_rename_on_fat() {
+    use std::io::Write;
     let images = tempfile::tempdir().unwrap();
     let f = Fixture::new();
     let _volume = Volume::mounted(images.path(), "FAT32", f.path("fat"));
+    // Keeps the system from writing its log of events into the place that is freed.
+    f.write("fat/.fseventsd/no_log", "");
+    f.write("fat/old.txt", "the old file");
+    // Once a write has found too little room, macOS 26 takes no smaller one to the same file.
+    for (name, size) in [("fat/filler", 1 << 20), ("fat/rest", 512)] {
+        let mut filler = std::fs::File::create(f.path(name)).unwrap();
+        while filler.write_all(&vec![0; size]).is_ok() {}
+    }
     a_deletion_and_a_creation_are_no_rename(&f, "fat/old.txt", "fat/new.txt");
 }
 
