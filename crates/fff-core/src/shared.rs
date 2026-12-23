@@ -490,10 +490,28 @@ impl SharedFilePicker {
             .is_some_and(|git_dirs| git_dirs.register(git_dir, work_tree))
     }
 
-    pub(crate) fn forget_git_dirs_under(&self, path: &Path) {
-        if let Some(git_dirs) = self.git_dirs() {
-            git_dirs.forget_under(path);
+    // See `GitDirs::follow_heads`; the watches it asks for go to `watches`.
+    pub(crate) fn follow_heads(
+        &self,
+        path: &Path,
+        removed: bool,
+        watches: &mut Vec<crate::watch::GitStateChange>,
+    ) -> Vec<PathBuf> {
+        (self.git_dirs())
+            .map(|git_dirs| git_dirs.follow_heads(path, removed, watches))
+            .unwrap_or_default()
+    }
+
+    // Returns the work trees of the repositories that went.
+    pub(crate) fn forget_git_dirs_under(&self, path: &Path) -> Vec<PathBuf> {
+        let Some(watches) = self.installed_watches() else {
+            return Vec::new();
+        };
+        let forgotten = watches.git_dirs.forget_under(path);
+        if !forgotten.is_empty() {
+            watches.request_git_state(crate::watch::GitStateChange::Forgotten);
         }
+        forgotten
     }
 
     pub(crate) fn registered_git_dir(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {

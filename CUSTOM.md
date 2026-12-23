@@ -101,6 +101,12 @@ touches the files:
   requires: upstream uses it in `file_search.rs` and `server.rs`, which the
   fork removed. When an update brings a new use of it, the dependency returns
   with it.
+- `publish = false` ends the `[package]` table of `fff-search` and of the crates
+  that depend on it, `fff-c`, `fff-mcp`, `fff-nvim` and `fff-python`: they build
+  only with the fork's copy of `notify` (below), which a published crate cannot
+  name, and `package` skips a crate marked so. The fork publishes npm packages
+  and no crate; the crates of these names on crates.io are upstream's. A new
+  crate that depends on `fff-search` needs the line too. They go with the copy.
 
 The flow's `fmt`, `clippy`, `test`, `msrv`, `deny`, `advisories`, `shear` and
 `package` run on the whole workspace with its default features. The fork's own
@@ -112,21 +118,27 @@ Rust release that `rust-version` names, and `fff-service` the Windows target.
 The flow's `test` and the fork's `native-tests` and `macos-tests` test with the
 OS file watchers, the last two with zlob.
 
-`git intake verify` runs every task of `rust:check` but `rust:test`, then the
-fork's two, then [`packages-check`](#typescript-checks), then the tests with
-polling watchers (`make test-rust` and `make test-mcp`). `.git-intake.toml` names the tasks in a list written by hand: a task
-the flow adds to `rust:check` has to be added to it. `rust:test` stays out
-because it uses the OS file watchers, with which these tests fail now and then
-on macOS and would fail an update for no reason of its own:
+`git intake verify` runs `mise run rust:check`, then the fork's two, then
+[`packages-check`](#typescript-checks), then the tests with polling watchers
+(`make test-rust` and `make test-mcp`). `rust:check` runs the suite with the OS
+file watchers of the machine; the pipeline does so on Linux in merge requests and
+on macOS for `main` and releases. `verify` alone runs a failed test again, and
+only the tests that the profile `verify` of `.config/nextest.toml` names, with
+the reason: they fail when FSEvents loses their one change, or tells next to
+nothing for minutes.
 
-- `renaming_out_of_a_watched_subtree_still_notifies`
-- `renaming_into_a_watched_subtree_still_notifies`
-- `a_linked_worktree_hears_its_refs_with_the_native_watcher`
-- `listeners_hear_once_of_each_repository_after_a_rebuild_per_directory`
-
-The pipeline runs the suite with those watchers on Linux in merge requests and
-on macOS for `main` and releases. Once the four are reliable, `mise run
-rust:check` replaces the list.
+On a loaded Mac, FSEvents holds every client's deliveries back at once, 15 s and
+more, tells a stream of old changes, those made before it started too, and loses
+some changes, for one stream or for all, without saying so. The tests tell such
+a loss from one of the index's own through
+`crates/fff-core/tests/support/fsevents.rs`: a stream beside the index says what
+FSEvents told, a change it was not told of is made again, and one it was told of
+has to reach the index. Upstream's `dir_index_consistency_test.rs`,
+`fs_delete_handler_test.rs`, `git_status_pause_test.rs`,
+`new_directory_watcher_test.rs` and `watch_subscription_test.rs` in
+`crates/fff-core/tests/` differ in taking their limits from it, and the last in
+its tests of native renames and refs. Keep that when an update touches them, and
+use it in a new test of native watchers.
 
 `rust-toolchain.toml` pins the flow's Rust where upstream asks for `stable`;
 keep the pin when an update touches the file, and move it in the merge request
@@ -140,6 +152,22 @@ update.
 
 The fork's own crate, `fff-service`, keeps its lints in its own
 manifest rather than the workspace's, which upstream's crates inherit.
+
+`notify` and `notify-debouncer-full` in the root `Cargo.toml` are ahead of
+upstream's until an update brings upstream's own move to notify 9; take
+upstream's lines then, at 9.0.1 or later. An older notify tells a path's changes
+from before it was watched as new.
+
+`[patch.crates-io]` there takes `notify` and `notify-types` from the fork's copy,
+`sakiori-oss/notify`: the tag `notify-9.0.1` with two changes. One is the fix of
+notify-rs/notify#1143, without which the process crashes when FSEvents refuses a
+stream. The other is `Config::with_fsevent_watch_root`, which creates a stream
+that takes no file descriptors (see the two streams of an index below). All that
+is published is built from this workspace, so with it. Cargo applies a patch only
+in the workspace that names it: without the same patch of its own, a workspace
+that takes `fff-search` as a dependency does not build. Remove the patch, the
+source in `deny.toml` and the `publish = false` lines once a release of notify
+holds both.
 
 On a conflict in `Cargo.lock`, take upstream's file, then run
 `cargo update -p <crate>` for each crate the `deny` or `advisories` job names
@@ -184,15 +212,6 @@ Two jobs run the checks upstream has for `packages/`:
   newer one, with `npm install --package-lock-only --save-exact --force
   @oven/bun-linux-x64@<version>` in that directory.
 
-Three tests of `packages/fff-bun/test/git-lifecycle.test.ts` are skipped, those
-that wait for a file to become `clean` after a commit: `committing makes the file
-'clean'`, `committing the modification returns to 'clean'` and `full add-commit
-cycle for subdirectory file`. About one commit in a hundred leaves the file
-`staged_new` until the next change, in upstream's library too: git appends to
-`logs/HEAD`, which the watcher follows, just before it moves the branch's ref,
-which it does not, and a status read between the two stays. Run them again once
-the index reads the status after the ref has moved.
-
 `pi-fff` imports `@ff-labs/fff-node`, upstream's package. Its `tsconfig.json`
 takes that package's types from `packages/fff-node`, where the fork's
 `@sakiori/fff-node` with another API stands, so the script checks `pi-fff` in a
@@ -229,6 +248,54 @@ there proves nothing. For each upstream commit that touches them:
   - Only the watcher's own thread starts, changes and stops its streams. A
     scan that installs a watcher walks once the watcher is installed, and a
     stopped watcher stays stopped for its index.
+  - An index has two FSEvents streams (`Tapped`, `rescan_tap.rs`), however many
+    repositories it holds: one for its tree, whose paths never change, and one
+    for all git dirs outside the tree. Every change of paths starts a stream
+    again, and it may lose what changes meanwhile. So a repository outside the
+    tree is one path there, its common dir with all it holds, and after a start
+    the watcher tells of each repository that no longer looks as it did when its
+    listeners last heard of it (`GitDirs::look_again`), and of no other. Its state
+    and its refs are told apart, so each is recorded only when it is told.
+  - The stream of the tree has FSEvents watch the directories above it too
+    (`kFSEventStreamCreateFlagWatchRoot`), as the index has to hear when one of
+    them is renamed. That takes a file descriptor for each part of the path, and
+    FSEvents refuses a stream there are too few for: with several paths it can
+    then close descriptor 0 of the process. The stream outside the tree goes
+    without the flag, so it takes no descriptors and only its limit of 4096 paths,
+    one for each repository, is left. Never give it the flag, or the tree's stream
+    a second path.
+  - Without the flag nothing tells that a directory above a repository outside the
+    tree was renamed. The links in the repository's worktrees then lead nowhere,
+    so the index tells nothing more of the repository, and a full rescan does not
+    mend it. Once the directory has its old name again, or `git worktree repair`
+    has corrected the links, the repository is followed on without a rescan.
+  - A stream the system refuses is an error, logged as it came. Both are asked for
+    again after a pause that grows from a second to an hour
+    (`pause_after_refusals`), as a refusal can cost the process a descriptor. An
+    index whose tree is not watched reads `Failed` and answers from its last scan.
+    Its first scan walks the tree all the same; after that it does not walk before
+    it is watched, unless a program asks for a rescan, as a walk without
+    descriptors misses directories. Then its rebuild tells what changed. Where the
+    stream outside the tree is refused, the index stays `Ready`, and what changed
+    there is told by how each repository looks. notify tells of one failure only:
+    where a path fails with the stream, a held path is watched again, which starts
+    the stream or says why not.
+  - The git status is compared with the commit of the ref HEAD names, so
+    `git_dirs.rs` follows that ref of each repository, by a watch of the
+    directory it lies in where no recursive watch covers it. The watch moves
+    with HEAD, and what is watched for a repository is taken back with it.
+    `logs/HEAD` stands for no change: git writes it before the ref moves, and
+    not at all for some changes.
+  - A rename's two names may come in batches of their own, or behind an older
+    event of the file, and nothing waits for them. Where the platform does not
+    pair them, on macOS, `other_names.rs` finds the other name by the file's
+    inode and device: a file about to leave the index is looked up in the file
+    system, a new one in the index. It does so on APFS and HFS+ alone, as FAT
+    gives a new file the inode of a deleted one. The entry of a file in
+    upstream's `types.rs` holds 40 bits of the inode for this and stays at 64
+    bytes.
+  - Events lost for the whole tree may have been those of its git state, so the
+    git status is read again and every repository announced with the walk.
   - Watch callbacks and repository and ref listeners run on one thread of
     their own, never on the loop, a walk or the watcher's thread.
   - The ref watches' state is a leaf lock: nothing else, the picker's lock
@@ -423,6 +490,11 @@ request runs the pipeline.
 - `fff-mcp` makes no upstream update check.
 - The index follows directories rewalked or replaced while it watches them,
   and reports rewalked directories exactly.
+- The git status follows every move of the ref HEAD names, also by another
+  worktree, without a reflog, or a while after the reflog is written.
+- On macOS a rename inside the index is reported as one `renamed` event,
+  whichever of its names FSEvents tells first and however far apart, where the
+  file system gives no inode twice.
 - One writer per index applies its changes in order. Watcher events, reported
   changes, lost events and changed ignore rules are checked again where they
   happened, by Git's stat data, instead of rescanning the index. A change

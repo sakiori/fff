@@ -8,7 +8,7 @@ use crate::stat::Stat;
 // modification time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct FileIdentity {
-    inode: u32,
+    inode: crate::stat::Inode,
     size: u64,
     mtime: u64,
 }

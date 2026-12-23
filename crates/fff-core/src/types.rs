@@ -269,7 +269,7 @@ pub struct FileItem {
     pub(crate) parent_dir_index: u32,
     // See `crate::stat::Stat`.
     pub(crate) stamp: u32,
-    pub(crate) inode: u32,
+    pub(crate) inode: crate::stat::PackedInode,
     pub(crate) modified_nanos: u32,
     flags: AtomicU8,
     /// Lazy mmap cache (boxed, set once). Only populated by the actual file
@@ -293,7 +293,7 @@ impl FileItem {
             modified: self.modified,
             nanos: self.modified_nanos,
             stamp: self.stamp,
-            inode: self.inode,
+            inode: self.inode.get(),
         }
     }
 
@@ -307,7 +307,7 @@ impl FileItem {
         self.modified = stat.modified;
         self.modified_nanos = stat.nanos;
         self.stamp = stat.stamp;
-        self.inode = stat.inode;
+        self.inode = crate::stat::PackedInode::of(stat.inode);
     }
 }
 
@@ -365,7 +365,7 @@ impl FileItem {
             path,
             parent_dir_index: u32::MAX,
             stamp: 0,
-            inode: 0,
+            inode: crate::stat::PackedInode::default(),
             modified_nanos: 0,
             size,
             modified,

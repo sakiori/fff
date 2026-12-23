@@ -4,6 +4,7 @@ use super::rescan_tap::{RescanLog, Tapped};
 use crate::constants::MAX_OVERFLOW_FILES;
 use crate::error::Error;
 use crate::file_picker::{FFFMode, FilePicker, FilePickerIgnoreOptions};
+use crate::rescan_schedule::pause_after_refusals;
 use crate::scm::{ScmStatusWorker, ScmWorkspace};
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::walk::DirHook;
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 // The OS-native backend; test and debug builds can poll instead (see `test_poll_interval`).
@@ -28,62 +29,89 @@ impl Debouncer {
     fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
         #[cfg(test)]
         let _starting = StartGuard::begin(self);
+        #[cfg(test)]
+        if REFUSED.lock().iter().any(|refused| refused == path) {
+            return Err(notify::Error::new(notify::ErrorKind::WatchStartFailed));
+        }
         match self {
             Debouncer::Native(debouncer) => debouncer.watch(path, mode),
             Debouncer::Poll(debouncer) => debouncer.watch(path, mode),
         }
     }
 
-    // Applies every op in one update, going on past a failed one, and returns whether the
-    // event stream restarted for it. FSEvents restarts its stream on every update, also for a
-    // path it watches already, and the new stream starts from now.
-    fn update(&mut self, mut ops: Vec<PathOp>) -> bool {
-        let restarts = self.restarts_stream();
-        if restarts && let Ok(watched) = self.watched_paths() {
-            ops.retain(|op| match op {
-                PathOp::Watch(path, config) => !watched
-                    .iter()
-                    .any(|(known, mode)| known == path && *mode == config.recursive_mode()),
-                PathOp::Unwatch(_) => true,
-            });
-        }
-        let restarted = restarts && !ops.is_empty();
+    // Applies every op in one update, going on past a failed one, and returns the paths whose watch
+    // does not stand. On FSEvents the stream outside the tree starts again (see `Tapped`): refused,
+    // it takes in all its paths once a later update starts it.
+    fn update(&mut self, mut ops: Vec<PathOp>) -> Failed {
+        let Failed {
+            mut paths,
+            mut refused,
+            mut unsure,
+        } = Failed::default();
         #[cfg(test)]
-        let _starting = restarted.then(|| StartGuard::begin(self));
+        ops.retain(|op| {
+            let refused = matches!(op, PathOp::Watch(path, _) if REFUSED.lock().contains(path));
+            paths.extend(refused.then(|| op.as_path().to_path_buf()));
+            !refused
+        });
+        #[cfg(test)]
+        let _starting = self.starts_stream(&ops).then(|| StartGuard::begin(self));
         while !ops.is_empty() {
             let result = match self {
                 Debouncer::Native(debouncer) => debouncer.update_paths(ops),
                 Debouncer::Poll(debouncer) => debouncer.update_paths(ops),
             };
             let Err(error) = result else {
+                unsure = false;
                 break;
             };
+            unsure = error.origin.is_some();
             match &error.origin {
                 Some(PathOp::Watch(path, _)) => {
-                    warn!("Failed to watch {}: {}", path.display(), error.source)
+                    warn!("Failed to watch {}: {}", path.display(), error.source);
+                    paths.push(path.clone());
                 }
                 // Its directory went, and the backend dropped the watch with it.
                 Some(PathOp::Unwatch(path)) => {
                     debug!("Failed to unwatch {}: {}", path.display(), error.source)
                 }
-                None => warn!("Failed to update the watched paths: {}", error.source),
+                Some(_) => warn!("Failed to update a watched path: {}", error.source),
+                None => refused = Some(error.source),
             }
             ops = error.remaining;
         }
-        restarted
+        Failed {
+            paths,
+            refused,
+            unsure,
+        }
     }
 
-    // FSEvents restarts its one stream for every change of the watched paths.
-    fn restarts_stream(&self) -> bool {
+    // Whether FSEvents starts a stream for `ops`.
+    #[cfg(test)]
+    fn starts_stream(&self, ops: &[PathOp]) -> bool {
+        let watched = self.watched_paths().unwrap_or_default();
+        let changes = |op: &PathOp| {
+            let path = op.as_path();
+            let covered = (watched.iter()).any(|(known, mode)| {
+                *mode == RecursiveMode::Recursive && known != path && path.starts_with(known)
+            });
+            let known = watched.iter().any(|(known, _)| known == path);
+            !covered && known != matches!(op, PathOp::Watch(..))
+        };
         matches!(self, Debouncer::Native(_))
             && <notify::RecommendedWatcher as Watcher>::kind() == WatcherKind::Fsevent
+            && ops.iter().any(changes)
     }
 
+    #[cfg(test)]
     fn watched_paths(&self) -> notify::Result<Vec<(PathBuf, RecursiveMode)>> {
-        match self {
+        let watched = match self {
             Debouncer::Native(debouncer) => debouncer.watched_paths(),
             Debouncer::Poll(debouncer) => debouncer.watched_paths(),
-        }
+        }?;
+        let pair = |watched: notify::WatchedPath| (watched.path, watched.recursive_mode);
+        Ok(watched.into_iter().map(pair).collect())
     }
 
     fn stop_nonblocking(self) {
@@ -92,6 +120,16 @@ impl Debouncer {
             Debouncer::Poll(debouncer) => debouncer.stop_nonblocking(),
         }
     }
+}
+
+// What of an update does not stand.
+#[derive(Default)]
+struct Failed {
+    paths: Vec<PathBuf>,
+    // Why FSEvents did not start the stream outside the tree.
+    refused: Option<notify::Error>,
+    // The last op failed, and notify tells that alone: whether the stream started, it only logs.
+    unsure: bool,
 }
 
 /// The index's file-system watcher: its owner thread alone starts, changes and stops its streams,
@@ -111,16 +149,15 @@ pub(crate) struct Watches {
     // Watchman's crawler adds its inotify watches; held for one subscription at a time.
     directories: Mutex<Option<Debouncer>>,
     recursive: bool,
-    // FSEvents restarts a stream for every change, so nothing waits for one there.
-    restarts: bool,
+    // FSEvents takes its time to start a stream, so no walk waits for one there, and one that
+    // starts again can lose what changes meanwhile.
+    fsevents: bool,
     pub(super) refs: RefWatches,
     // The git dirs this watcher watches, which its walks register: a new watcher starts with
     // none but the own one, so it watches every repository its walk meets.
     pub(crate) git_dirs: Arc<crate::git_dirs::GitDirs>,
     git_status: Arc<dyn ScmStatusWorker>,
     base_path: PathBuf,
-    // Set when the index's first walk begins; what a stream misses before, the walk reads.
-    walking: AtomicBool,
     // A rebuild's new watcher tells listeners of no repository until the rebuild announces
     // every one, so each is heard once.
     quiet: AtomicBool,
@@ -132,6 +169,21 @@ pub(crate) struct Watches {
 }
 
 impl Watches {
+    // Listeners are about to hear of the state of the work trees of `states`, which is read again,
+    // and of the refs of those of `refs`. What a stream that starts again loses after this moment
+    // shows by how a repository looks then.
+    pub(super) fn look<'a>(
+        &self,
+        states: impl IntoIterator<Item = &'a PathBuf>,
+        refs: impl IntoIterator<Item = &'a PathBuf>,
+    ) {
+        if self.fsevents {
+            let states: Vec<&PathBuf> = states.into_iter().collect();
+            let refs: Vec<&PathBuf> = refs.into_iter().collect();
+            self.git_dirs.look(&self.base_path, &states, &refs);
+        }
+    }
+
     pub(super) fn send(&self, task: WatchTask) -> bool {
         #[cfg(test)]
         self.queued.fetch_add(1, Ordering::SeqCst);
@@ -143,11 +195,11 @@ impl Watches {
         sent
     }
 
-    // `announced`: the work trees the batch that saw the change announced.
-    pub(super) fn request_git_state(&self, change: GitStateChange, announced: &[PathBuf]) -> bool {
+    pub(crate) fn request_git_state(&self, change: GitStateChange) -> bool {
         self.send(match change {
             GitStateChange::Repository(work_tree) => WatchTask::NewRepository(work_tree),
-            GitStateChange::Log(git_dir) => WatchTask::NewGitLog(git_dir, announced.to_vec()),
+            GitStateChange::Head(git_dir, gone) => WatchTask::FollowHead(git_dir, gone),
+            GitStateChange::Forgotten => WatchTask::TakeBack,
             GitStateChange::Info(git_dir) => WatchTask::NewGitInfo(git_dir),
         })
     }
@@ -160,9 +212,9 @@ impl Watches {
 
     // The tasks a leaving owner thread drops count as handled, and none is queued after.
     #[cfg(test)]
-    fn drop_queued(&self, tasks: &mpsc::Receiver<WatchTask>) {
+    fn drop_queued(&self, tasks: &mpsc::Receiver<WatchTask>, waiting: usize) {
         self.tasks.lock().take();
-        let dropped = tasks.try_iter().count();
+        let dropped = tasks.try_iter().count() + waiting;
         self.queued.fetch_sub(dropped, Ordering::SeqCst);
     }
 
@@ -172,34 +224,49 @@ impl Watches {
         self.send(task(reply)).then(|| answer.recv().ok()).flatten()
     }
 
-    // The paths a stream watches, as its owner thread reads them within a minute.
-    #[cfg(all(test, target_os = "macos"))]
-    fn watched_paths(&self, outside: bool) -> Vec<(PathBuf, RecursiveMode)> {
+    // The paths the streams watch, as their owner thread reads them within a minute.
+    #[cfg(test)]
+    fn watched_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let (reply, answer) = mpsc::channel();
-        let sent = self.send(WatchTask::Watched { outside, reply });
+        let sent = self.send(WatchTask::Watched(reply));
         let answer = sent.then(|| answer.recv_timeout(Duration::from_secs(60)));
         answer.and_then(Result::ok).unwrap_or_default()
     }
-}
-
-// The tree's recursive stream, and on FSEvents one for paths outside it: a stream restarts from
-// "now" on each change of its paths, so later changes go outside, where a restart loses no file.
-struct Streams {
-    // `None` where the tree is watched per directory: `Watches::directories` holds that stream.
-    tree: Option<Debouncer>,
-    outside: Option<Debouncer>,
 }
 
 // The owner thread, the one actor that holds the streams: every change of what they watch
 // reaches it as a task, in order.
 struct Owner {
     watches: Arc<Watches>,
-    streams: Streams,
+    // `None` where the tree is watched per directory: `Watches::directories` holds the stream.
+    stream: Option<Debouncer>,
     picker: crate::shared::WeakFilePicker,
     own_work_tree: Option<PathBuf>,
+    own_git_dir: Option<PathBuf>,
     lost: Lost,
+    // The paths watched for the git state of each git dir. Several may need one path, which is
+    // taken back with the last of them.
+    held: ahash::AHashMap<PathBuf, Held>,
+    // The stream outside the tree did not start: when it is tried again, and how often it was refused.
+    refused: Option<(Instant, u32)>,
+    // Whether the stream outside the tree started again since the repositories were looked at.
+    restarted: bool,
     // The work trees the task in hand found for listeners, each told once when it ends.
     told: Told,
+}
+
+#[derive(Default)]
+struct Held {
+    // See `git_state_watches`; the own repository's stay for as long as the watcher.
+    state: Vec<(PathBuf, RecursiveMode)>,
+    // Where the ref of its HEAD shows, only while a watch stands there.
+    head: Vec<PathBuf>,
+}
+
+impl Held {
+    fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.state.iter().map(|(path, _)| path).chain(&self.head)
+    }
 }
 
 #[derive(Default)]
@@ -211,7 +278,20 @@ struct Told {
 impl Owner {
     // Until the watcher stops: the tasks still queued then are dropped, and the streams stop.
     fn run(mut self, tasks: mpsc::Receiver<WatchTask>) {
-        while let Ok(task) = tasks.recv() {
+        let mut waiting: std::collections::VecDeque<WatchTask> = Default::default();
+        while let Some(mut task) = waiting.pop_front().or_else(|| self.next(&tasks)) {
+            waiting.extend(tasks.try_iter());
+            // Repositories that wait one behind the other are taken in as one task, which goes
+            // through all the known ones once.
+            if let WatchTask::WatchRepositories(met) = &mut task {
+                while let Some(WatchTask::WatchRepositories(more)) =
+                    waiting.pop_front_if(|next| matches!(next, WatchTask::WatchRepositories(_)))
+                {
+                    met.extend(more);
+                    #[cfg(test)]
+                    self.watches.queued.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
             // Once the watcher stopped or its picker was dropped, the thread leaves.
             let Some(picker) = self.live().then(|| self.picker.upgrade()).flatten() else {
                 #[cfg(test)]
@@ -227,8 +307,9 @@ impl Owner {
             let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 #[cfg(test)]
                 panicking_task(&self.watches.base_path);
+                self.watch_at_once(&task, &waiting);
                 self.handle(&picker, task);
-                self.tell(&picker);
+                self.tell(&picker, waiting.is_empty());
             }));
             #[cfg(test)]
             TASK.with(|task| task.set(0));
@@ -242,17 +323,27 @@ impl Owner {
             }
         }
         #[cfg(test)]
-        self.watches.drop_queued(&tasks);
+        self.watches.drop_queued(&tasks, waiting.len());
         let directories = self.watches.directories.lock().take();
-        let streams = [
-            self.streams.tree.take(),
-            self.streams.outside.take(),
-            directories,
-        ];
-        streams
-            .into_iter()
-            .flatten()
+        (self.stream.take().into_iter())
+            .chain(directories)
             .for_each(Debouncer::stop_nonblocking);
+    }
+
+    // The next task, or the one to start a refused stream again once that is due.
+    fn next(&self, tasks: &mpsc::Receiver<WatchTask>) -> Option<WatchTask> {
+        let Some((due, _)) = self.refused else {
+            return tasks.recv().ok();
+        };
+        match tasks.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            Ok(task) => Some(task),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                #[cfg(test)]
+                self.watches.queued.fetch_add(1, Ordering::SeqCst);
+                Some(WatchTask::StartAgain)
+            }
+        }
     }
 
     // Whether the watcher still runs: a task in flight when it stops tells nobody of it.
@@ -273,8 +364,6 @@ impl Owner {
     }
 
     fn handle(&mut self, picker: &SharedFilePicker, task: WatchTask) {
-        let covered =
-            |dir: &Path| self.watches.recursive && dir.starts_with(&self.watches.base_path);
         match task {
             WatchTask::NewRepository(work_tree) => {
                 self.watch_directory(&work_tree);
@@ -282,26 +371,23 @@ impl Owner {
                     && let Some(git_dir) = git_dir_of(&work_tree)
                     && self.watches.git_dirs.register(&git_dir, &work_tree)
                 {
-                    self.watch_repository(picker, &work_tree, &git_dir);
+                    self.watch_repositories(picker, &[(work_tree, git_dir)]);
                 }
             }
-            WatchTask::WatchRepository {
-                work_tree,
-                git_dir,
-                done,
-            } => {
-                self.watch_repository(picker, &work_tree, &git_dir);
-                if let Some(done) = done {
+            WatchTask::WatchRepositories(met) => {
+                let (met, done): (Vec<_>, Vec<_>) = (met.into_iter())
+                    .map(|met| ((met.work_tree, met.git_dir), met.done))
+                    .unzip();
+                self.watch_repositories(picker, &met);
+                for done in done.into_iter().flatten() {
                     let _ = done.send(());
                 }
             }
-            WatchTask::NewGitLog(git_dir, announced) => {
-                let covered = covered(&git_dir);
-                self.watch_new_log(picker, &git_dir, covered, &announced);
-            }
+            WatchTask::FollowHead(git_dir, gone) => self.follow_head(&git_dir, gone.as_deref()),
+            WatchTask::TakeBack => self.take_back_forgotten(),
+            WatchTask::StartAgain => self.start_again(),
             WatchTask::NewGitInfo(git_dir) => {
-                let covered = covered(&git_dir);
-                self.watch_new_info(picker, &git_dir, covered);
+                self.watch_new_info(picker, &git_dir);
             }
             WatchTask::SyncRefs(told) => {
                 self.watches.refs.reread_storages();
@@ -327,13 +413,10 @@ impl Owner {
                     announce_git_state(picker, base_path, &workdir, &options, git_status, None);
                 }
             }
-            #[cfg(all(test, target_os = "macos"))]
-            WatchTask::Watched { outside, reply } => {
+            #[cfg(test)]
+            WatchTask::Watched(reply) => {
                 let directories = self.watches.directories.lock();
-                let stream = match outside {
-                    true => self.streams.outside.as_ref(),
-                    false => self.streams.tree.as_ref().or(directories.as_ref()),
-                };
+                let stream = self.stream.as_ref().or(directories.as_ref());
                 let mut paths =
                     (stream.and_then(|stream| stream.watched_paths().ok())).unwrap_or_default();
                 paths.sort();
@@ -342,111 +425,381 @@ impl Owner {
         }
     }
 
-    // Applies `ops` in one update and returns whether the git state of the repositories
-    // outside the tree must be announced again, as a stream restarted after the walk began.
-    fn update(&mut self, ops: Vec<PathOp>) -> bool {
-        let restarted = match (self.streams.outside.as_mut(), self.streams.tree.as_mut()) {
-            (Some(outside), _) => outside.update(ops),
-            (None, Some(tree)) => tree.update(ops),
-            (None, None) => (self.watches.directories.lock().as_mut())
-                .is_some_and(|directories| directories.update(ops)),
-        };
+    // Returns the paths whose watch does not stand, which are held no longer.
+    fn update(&mut self, ops: Vec<PathOp>) -> Vec<PathBuf> {
+        let outside = self.watches.fsevents
+            && (ops.iter()).any(|op| !op.as_path().starts_with(&self.watches.base_path));
         #[cfg(test)]
-        if restarted {
+        if started_by(&self.watches, self.stream.as_ref(), &ops) {
             started_stream(&self.watches.base_path);
         }
-        restarted && self.watches.walking.load(Ordering::Acquire)
-    }
-
-    // Watches a walked repository's git state unless covered, its followed refs in the same update,
-    // and announces it, as `git init` to `git add` outrun a walk; a first scan has none to hear it.
-    fn watch_repository(&mut self, picker: &SharedFilePicker, work_tree: &Path, git_dir: &Path) {
-        let watches = Arc::clone(&self.watches);
-        let mut ops = Vec::new();
-        if !watches.recursive || !git_dir.starts_with(&watches.base_path) {
-            ops.extend(git_dir_watches(git_dir));
+        let Failed {
+            paths: failed,
+            refused,
+            unsure,
+        } = if let Some(stream) = self.stream.as_mut() {
+            stream.update(ops)
+        } else if let Some(directories) = self.watches.directories.lock().as_mut() {
+            directories.update(ops)
+        } else {
+            Failed::default()
+        };
+        let unsure = outside && unsure;
+        if !unsure && (outside || refused.is_some()) {
+            #[cfg(test)]
+            let refused = (REFUSED_STREAMS.lock().contains(&self.watches.base_path))
+                .then(|| notify::Error::new(notify::ErrorKind::WatchStartFailed))
+                .or(refused);
+            self.started(refused);
         }
-        // A repository created again lost the watches of its refs; a linked worktree shares
-        // its main repository's.
-        let renew = (super::common_dir_of(git_dir) == git_dir).then_some(git_dir);
-        let refs = watches.refs.plan(picker, renew);
-        ops.extend(refs.ops);
-        if self.update(ops) {
-            self.recover_outside(picker);
-        }
-        self.told.refs.extend(refs.appeared);
-        self.told.repositories.push(work_tree.to_path_buf());
-    }
-
-    // What changed outside the tree while its stream restarted is lost: the own git status is
-    // read again, ref stores and logs that appeared get their watches, and the repositories
-    // whose git dir or common dir lies outside the tree are announced as changed.
-    fn recover_outside(&mut self, picker: &SharedFilePicker) {
-        let watches = Arc::clone(&self.watches);
-        let outside = |path: &Path| !path.starts_with(&watches.base_path);
-        let registered = watches.git_dirs.all();
-        let mut appeared = Vec::new();
-        // Each update adds only paths not watched yet, so the candidates bound the rounds.
-        let mut rounds = 0;
-        let mut bound = None;
-        loop {
-            let plan = watches.refs.plan(picker, None);
-            let git_dirs = (registered.iter())
-                .filter(|known| known.work_tree.starts_with(&watches.base_path))
-                .map(|known| known.git_dir.clone())
-                .chain(watches.refs.own_git_dir());
-            let logs: Vec<_> = (git_dirs.filter(|git_dir| outside(git_dir)))
-                .map(|git_dir| git_dir.join("logs"))
-                .collect();
-            let bound = *bound.get_or_insert(plan.candidates + logs.len() + 1);
-            let logs = (logs.into_iter())
-                .filter(|logs| logs.is_dir())
-                .map(PathOp::watch_non_recursive);
-            let ops = plan.ops.into_iter().chain(logs).collect();
-            appeared.extend(plan.appeared);
-            rounds += 1;
-            if !self.update(ops) {
-                break;
-            }
-            if rounds >= bound {
-                warn!(
-                    rounds,
-                    "Watches outside the tree kept changing while their stream restarted"
-                );
-                break;
+        if !failed.is_empty() {
+            for held in self.held.values_mut() {
+                held.state.retain(|(path, _)| !failed.contains(path));
+                held.head.retain(|path| !failed.contains(path));
             }
         }
-        // Read after the last restart, so the status cannot predate what it missed.
-        if watches.refs.own_git_dir_outside() {
-            watches.git_status.request_full_rescan();
+        // Watching a held path again starts a stream that was refused, or tells why not. It costs
+        // nothing while one runs.
+        if unsure {
+            self.start_again();
         }
-        let mut work_trees: Vec<PathBuf> = (registered.into_iter())
-            .filter(|known| {
-                known.work_tree.starts_with(&watches.base_path)
-                    && (outside(&known.git_dir) || outside(&known.common_dir))
+        failed
+    }
+
+    // The stream outside the tree was started again, or `refused`: it is tried again after a pause.
+    fn started(&mut self, refused: Option<notify::Error>) {
+        self.restarted = true;
+        let before = self.refused;
+        self.refused = refused.map(|error| {
+            // Tried ahead of its time, as other paths changed: the pause grows no longer for that.
+            if let Some(waiting) = before.filter(|(due, _)| Instant::now() < *due) {
+                return waiting;
+            }
+            let times = before.map_or(1, |(_, times)| times + 1);
+            let pause = pause_after_refusals(times);
+            warn!(
+                %error,
+                ?pause,
+                "The system does not watch the repositories outside {}: changes of their git state \
+                 go unseen until it does, and it is asked again after a pause",
+                self.watches.base_path.display()
+            );
+            (Instant::now() + pause, times)
+        });
+    }
+
+    // Any path of a stream that does not run, watched again, starts it with all of them.
+    fn start_again(&mut self) {
+        let base_path = &self.watches.base_path;
+        let outside = (self.held.values().flat_map(|held| &held.state))
+            .find(|(path, _)| !path.starts_with(base_path) && path.exists());
+        match outside.cloned() {
+            Some(watch) => drop(self.update(vec![watch_op(watch)])),
+            None => self.refused = None,
+        }
+    }
+
+    // Whether a git dir or a ref listener needs the watch of `path` itself.
+    fn needed(&self, path: &Path) -> bool {
+        (self.held.values().flat_map(Held::paths)).any(|known| known == path)
+            || self.watches.refs.watches(path)
+    }
+
+    // Whether the tree's watch, or a recursive one of git state, tells what happens in `dir`.
+    fn covered(&self, dir: &Path) -> bool {
+        self.watches.recursive && dir.starts_with(&self.watches.base_path)
+            || (self.held.values()).any(|held| recursively_in(&held.state, dir))
+    }
+
+    // Whether the index follows the repository of `git_dir`: one that went, or another worktree's
+    // whose files show beside those of a followed one, gets no watch.
+    fn follows(&self, git_dir: &Path) -> bool {
+        (self.watches.git_dirs.work_tree(git_dir)).is_some_and(|work_tree| {
+            work_tree.starts_with(&self.watches.base_path)
+                || self.own_work_tree.as_ref() == Some(&work_tree)
+        })
+    }
+
+    // A walk meets repositories faster than FSEvents starts a stream: those that wait are watched
+    // with the one in hand, so the stream they share starts again once.
+    fn watch_at_once(&mut self, task: &WatchTask, waiting: &std::collections::VecDeque<WatchTask>) {
+        if !self.watches.fsevents || !matches!(task, WatchTask::WatchRepositories(_)) {
+            return;
+        }
+        let met: Vec<PathBuf> = (std::iter::once(task).chain(waiting))
+            .filter_map(|task| match task {
+                WatchTask::WatchRepositories(met) => Some(met),
+                _ => None,
             })
-            .map(|known| known.work_tree.components().collect())
+            .flatten()
+            .map(|met| met.git_dir.clone())
+            .filter(|git_dir| !self.held.contains_key(git_dir) && self.follows(git_dir))
             .collect();
-        work_trees.extend(watches.refs.own_work_tree_outside());
-        self.told.repositories.extend(work_trees.iter().cloned());
-        self.told
-            .refs
-            .extend(appeared.into_iter().chain(work_trees));
+        self.watch_states(&met);
+    }
+
+    // Watches what the git state of a repository still lacks, and returns whether a watch was
+    // added.
+    fn watch_state(&mut self, git_dir: &Path) -> bool {
+        self.watch_states(&[git_dir.to_path_buf()])
+    }
+
+    fn watch_states(&mut self, git_dirs: &[PathBuf]) -> bool {
+        let mut ops = Vec::new();
+        let mut added = Vec::new();
+        for git_dir in git_dirs {
+            let new = self.lacking(git_dir, &mut ops);
+            ops.extend(new.iter().cloned().map(watch_op));
+            added.extend(new);
+        }
+        if ops.is_empty() {
+            return false;
+        }
+        let failed = self.update(ops);
+        added.iter().any(|(path, _)| !failed.contains(path))
+    }
+
+    // What to watch for the git state of a repository, held from now on. What it needs no more goes
+    // to `ops`.
+    fn lacking(&mut self, git_dir: &Path, ops: &mut Vec<PathOp>) -> Vec<(PathBuf, RecursiveMode)> {
+        // The own repository's stand from the start.
+        let own = self.own_git_dir.as_deref() == Some(git_dir);
+        if own && !self.watches.fsevents
+            || self.watches.recursive && git_dir.starts_with(&self.watches.base_path)
+        {
+            return Vec::new();
+        }
+        let wanted =
+            git_state_watches(git_dir, &self.watches.base_path, self.watches.fsevents, own);
+        if (self.held.get(git_dir)).is_some_and(|held| held.state == wanted) {
+            return Vec::new();
+        }
+        let mut new = wanted.clone();
+        new.retain(|(path, _)| !self.needed(path));
+        let held = self.held.entry(git_dir.to_path_buf()).or_default();
+        let before = std::mem::replace(&mut held.state, wanted);
+        ops.extend(self.take_back(before.into_iter().map(|(path, _)| path)));
+        new
+    }
+
+    // Takes back what of `paths` nothing needs any more. A walk's own watch of a directory in the
+    // tree stays, as that of a bare repository's `refs` is.
+    fn take_back(&self, paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathOp> {
+        let walked =
+            |path: &Path| path.starts_with(&self.watches.base_path) && !super::is_git_file(path);
+        (paths.into_iter())
+            .filter(|path| !self.needed(path) && !walked(path))
+            .map(PathOp::unwatch)
+            .collect()
+    }
+
+    // The directories whose refs need no watch of their own. On FSEvents the one path of a repository
+    // takes them in, or will once its task is handled.
+    fn watched_whole(&self) -> ahash::AHashSet<PathBuf> {
+        let watched = (self.held.values().flat_map(|held| &held.state))
+            .filter(|(_, mode)| *mode == RecursiveMode::Recursive)
+            .map(|(path, _)| path.clone());
+        let base_path = &self.watches.base_path;
+        let known = (self.watches.fsevents.then(|| self.watches.git_dirs.all()))
+            .into_iter()
+            .flatten()
+            .filter(|known| known.work_tree.starts_with(base_path))
+            .map(|known| known.common_dir)
+            .filter(|common_dir| !base_path.starts_with(common_dir));
+        watched.chain(known).collect()
+    }
+
+    // The changes of the ref watches. A path that a git dir needs too stays watched for it.
+    fn plan_refs(
+        &mut self,
+        picker: &SharedFilePicker,
+        renew: &ahash::AHashSet<PathBuf>,
+    ) -> super::ref_watches::RefPlan {
+        // Known repositories without a watch yet, as those whose task waits.
+        if self.watches.fsevents {
+            let waiting: Vec<PathBuf> = (self.watches.git_dirs.all().into_iter())
+                .map(|known| known.git_dir)
+                .filter(|git_dir| !self.held.contains_key(git_dir) && self.follows(git_dir))
+                .collect();
+            self.watch_states(&waiting);
+        }
+        // Read once the plan has read the repositories, as a walk registers more meanwhile.
+        let whole = std::cell::OnceCell::new();
+        let held = |dir: &Path| {
+            let whole = whole.get_or_init(|| self.watched_whole());
+            dir.ancestors().any(|dir| whole.contains(dir))
+        };
+        let mut plan = self.watches.refs.plan_beside(picker, renew, held);
+        let kept: Vec<PathBuf> = (plan.ops.iter())
+            .filter(|op| matches!(op, PathOp::Unwatch(_)) && self.needed(op.as_path()))
+            .map(|op| op.as_path().to_path_buf())
+            .collect();
+        (plan.ops).extend(kept.into_iter().map(PathOp::watch_non_recursive));
+        // Their listeners know their refs as they are now.
+        self.watches.look([], &plan.followed);
+        plan
+    }
+
+    // Repositories went: what only they needed is watched no longer.
+    fn take_back_forgotten(&mut self) {
+        let gone: Vec<PathBuf> = (self.held.keys())
+            .filter(|git_dir| self.own_git_dir.as_ref() != Some(git_dir))
+            .filter(|git_dir| self.watches.git_dirs.work_tree(git_dir).is_none())
+            .cloned()
+            .collect();
+        let held: Vec<PathBuf> = (gone.iter())
+            .filter_map(|git_dir| self.held.remove(git_dir))
+            .flat_map(|held| held.paths().cloned().collect::<Vec<_>>())
+            .collect();
+        let ops = self.take_back(once_each(held));
+        if !ops.is_empty() {
+            self.update(ops);
+        }
+    }
+
+    // What the repositories outside the tree lost while their stream started again: the state and
+    // the refs of those that look otherwise than when their listeners last heard of them. A stream that
+    // was refused goes on from the last event it told, so a change made meanwhile is told twice, by
+    // its look and by its event: that costs a listener one more read of the status or the refs.
+    fn tell_unseen(&mut self) {
+        for unseen in self.watches.git_dirs.look_again(&self.watches.base_path) {
+            let work_tree: PathBuf = unseen.work_tree.components().collect();
+            if unseen.state {
+                if self.own_work_tree.as_ref() == Some(&unseen.work_tree) {
+                    self.watches.git_status.request_full_rescan();
+                }
+                self.told.repositories.push(work_tree.clone());
+            }
+            if unseen.refs {
+                self.told.refs.push(work_tree);
+            }
+        }
+    }
+
+    // Watches the git state of walked repositories, each a work tree and its git dir, unless covered,
+    // with their followed refs, and announces them, as `git init` to `git add` outrun a walk; a first
+    // scan has none to hear it.
+    fn watch_repositories(&mut self, picker: &SharedFilePicker, met: &[(PathBuf, PathBuf)]) {
+        // A git dir created again lost its watches with the old one.
+        let git_dirs: ahash::AHashSet<PathBuf> =
+            met.iter().map(|(_, git_dir)| git_dir.clone()).collect();
+        let lost = |path: &Path| path.ancestors().any(|dir| git_dirs.contains(dir));
+        for held in self.held.values_mut() {
+            held.state.retain(|(path, _)| !lost(path));
+            held.head.retain(|path| !lost(path));
+        }
+        let followed: Vec<PathBuf> = (git_dirs.iter())
+            .filter(|git_dir| self.follows(git_dir))
+            .cloned()
+            .collect();
+        self.watch_states(&followed);
+        // So did its refs; a linked worktree shares its main repository's.
+        let mut renew = git_dirs;
+        renew.retain(|git_dir| super::common_dir_of(git_dir) == *git_dir);
+        let refs = self.plan_refs(picker, &renew);
+        if !refs.ops.is_empty() {
+            self.update(refs.ops);
+        }
+        for git_dir in &followed {
+            self.watch_head(git_dir);
+        }
+        let work_trees = met.iter().map(|(work_tree, _)| work_tree);
+        (self.watches).look(work_trees.clone(), &refs.appeared);
+        self.told.repositories.extend(work_trees.cloned());
+        self.told.refs.extend(refs.appeared);
+    }
+
+    // Watches where the ref of a repository's HEAD shows, nearer to it as its directories appear,
+    // and no longer where it showed before. Returns whether a watch was added: the ref may have
+    // moved before it. One that failed is tried again the next time.
+    fn watch_head(&mut self, git_dir: &Path) -> bool {
+        let watches = Arc::clone(&self.watches);
+        let watch = |dirs: &[PathBuf]| -> Vec<PathOp> {
+            dirs.iter().map(PathOp::watch_non_recursive).collect()
+        };
+        if !self.follows(git_dir) {
+            return false;
+        }
+        let mut added = self.watch_state(git_dir);
+        let mut refused: Vec<PathBuf> = Vec::new();
+        loop {
+            let mut wanted = watches.git_dirs.head_dirs(git_dir);
+            wanted.retain(|dir| !self.covered(dir));
+            wanted.sort_unstable();
+            wanted.dedup();
+            let held = self.held.entry(git_dir.to_path_buf()).or_default();
+            if held.head == wanted {
+                return added;
+            }
+            let before = std::mem::take(&mut held.head);
+            let mut new = wanted.clone();
+            new.retain(|dir| !before.contains(dir) && !self.needed(dir));
+            if new.iter().any(|dir| refused.contains(dir)) {
+                self.held.entry(git_dir.to_path_buf()).or_default().head = before;
+                return added;
+            }
+            self.held.entry(git_dir.to_path_buf()).or_default().head = wanted.clone();
+            let mut ops = self.take_back(before.iter().cloned());
+            ops.extend(watch(&new));
+            let failed = self.update(ops);
+            if !failed.is_empty() {
+                // Nearer to the ref none stands, so the ones before stay.
+                wanted.retain(|dir| !failed.contains(dir));
+                let mut back = before;
+                back.retain(|dir| !wanted.contains(dir));
+                let lost = self.update(watch(&back));
+                back.retain(|dir| !lost.contains(dir));
+                wanted.extend(back);
+                self.held.entry(git_dir.to_path_buf()).or_default().head = wanted;
+            }
+            added |= new.iter().any(|dir| !failed.contains(dir));
+            refused.extend(failed);
+        }
+    }
+
+    // HEAD names another ref, or a directory on the way to its ref came or went, as `gone` did.
+    fn follow_head(&mut self, git_dir: &Path, gone: Option<&Path>) {
+        if let Some(gone) = gone {
+            let mut went = Vec::new();
+            for held in self.held.values_mut() {
+                went.extend((held.head.iter().filter(|dir| dir.starts_with(gone))).cloned());
+                held.head.retain(|dir| !dir.starts_with(gone));
+            }
+            let ops = self.take_back(once_each(went));
+            if !ops.is_empty() {
+                self.update(ops);
+            }
+        }
+        if !self.watch_head(git_dir) {
+            return;
+        }
+        let Some(work_tree) = self.watches.git_dirs.work_tree(git_dir) else {
+            return;
+        };
+        self.watches.look([&work_tree], []);
+        if self.own_work_tree.as_ref() == Some(&work_tree) {
+            self.watches.git_status.request_full_rescan();
+        }
+        self.told.repositories.push(work_tree);
     }
 
     // Brings the ref watches in line with the ref listeners, which hear of each work tree whose
     // refs appeared or that `told` names.
     fn sync_refs(&mut self, picker: &SharedFilePicker, told: Vec<PathBuf>) {
-        let plan = self.watches.refs.plan(picker, None);
-        if self.update(plan.ops) {
-            self.recover_outside(picker);
+        let plan = self.plan_refs(picker, &Default::default());
+        if !plan.ops.is_empty() {
+            self.update(plan.ops);
         }
+        self.watches.look([], &plan.appeared);
         self.told.refs.extend(told.into_iter().chain(plan.appeared));
     }
 
     // Tells listeners once of each work tree the task found, unless the watcher stopped or is
-    // quiet: a stream restart within the task finds some of them again.
-    fn tell(&mut self, picker: &SharedFilePicker) {
+    // quiet. All repositories are looked at again after the `last` task that waits, not after each.
+    fn tell(&mut self, picker: &SharedFilePicker, last: bool) {
+        if last && std::mem::take(&mut self.restarted) {
+            self.tell_unseen();
+        }
         let Told { repositories, refs } = std::mem::take(&mut self.told);
         if !self.tells() {
             return;
@@ -459,45 +812,27 @@ impl Owner {
         }
     }
 
-    // Watches the log a git dir gained unless the tree's watch covers it, and announces its
-    // repository, whose HEAD moved unwatched, unless covered and its batch announced it already.
-    fn watch_new_log(
-        &mut self,
-        picker: &SharedFilePicker,
-        git_dir: &Path,
-        covered: bool,
-        announced: &[PathBuf],
-    ) {
-        let canonical = |path: &Path| crate::path_utils::canonicalize(path).ok();
-        let own = (self.own_work_tree.as_ref())
-            .filter(|_| {
-                (self.watches.refs.own_git_dir())
-                    .is_some_and(|own| canonical(&own) == canonical(git_dir))
-            })
-            .cloned();
-        let work_tree = own.or_else(|| {
-            (self.watches.git_dirs.holding(&git_dir.join("logs")))
-                .filter(|(registered, _)| registered == git_dir)
-                .map(|(_, work_tree)| work_tree)
-        });
-        let Some(work_tree) = work_tree else {
-            return;
-        };
-        let logs = PathOp::watch_non_recursive(git_dir.join("logs"));
-        if !covered && self.update(vec![logs]) {
-            self.recover_outside(picker);
-        }
-        if !(covered && announced.contains(&work_tree)) {
-            self.told.repositories.push(work_tree);
-        }
-    }
-
     // Watches a git dir's `info` that appeared after the git dir was watched; its exclude file,
     // maybe written before the watch, is checked as if changed, which applies its rules.
-    fn watch_new_info(&mut self, picker: &SharedFilePicker, git_dir: &Path, covered: bool) {
+    fn watch_new_info(&mut self, picker: &SharedFilePicker, git_dir: &Path) {
         let info = git_dir.join("info");
-        if !covered && self.update(vec![PathOp::watch_non_recursive(info.clone())]) {
-            self.recover_outside(picker);
+        let sharing: Vec<PathBuf> = (self.watches.git_dirs.all().into_iter())
+            .filter(|known| known.common_dir == git_dir || known.git_dir == git_dir)
+            .map(|known| known.git_dir)
+            .collect();
+        // One path takes in all of a repository on FSEvents, also of one whose task waits.
+        if self.watches.fsevents {
+            let followed = sharing.iter().filter(|git_dir| self.follows(git_dir));
+            let followed: Vec<PathBuf> = followed.cloned().collect();
+            self.watch_states(&followed);
+        }
+        if !self.covered(&info)
+            && (self.update(vec![PathOp::watch_non_recursive(info.clone())])).is_empty()
+        {
+            for git_dir in sharing {
+                let held = self.held.entry(git_dir).or_default();
+                held.state.push((info.clone(), RecursiveMode::NonRecursive));
+            }
         }
         let exclude = info.join("exclude");
         if self.live() && exclude.is_file() {
@@ -532,14 +867,15 @@ impl WatcherOptions {
 pub(super) enum WatchTask {
     /// A `.git` appeared in this directory, which the walk had already reached.
     NewRepository(PathBuf),
-    /// A walk met the repository of this work tree and registered this git dir.
-    WatchRepository {
-        work_tree: PathBuf,
-        git_dir: PathBuf,
-        done: Option<mpsc::Sender<()>>,
-    },
-    /// This git dir gained its `logs`, in a batch that announced these work trees.
-    NewGitLog(PathBuf, Vec<PathBuf>),
+    /// A walk met these repositories and registered their git dirs.
+    WatchRepositories(Vec<Met>),
+    /// The HEAD of this git dir names another ref, or a directory on the way to its ref appeared,
+    /// or went, as the one named did.
+    FollowHead(PathBuf, Option<PathBuf>),
+    /// Repositories were forgotten: what is watched for them alone is taken back.
+    TakeBack,
+    /// FSEvents refused the stream outside the tree some time ago.
+    StartAgain,
     /// This git dir gained its `info`, which holds its exclude file.
     NewGitInfo(PathBuf),
     /// A ref store or its format may have changed: the ref watches follow, and ref listeners
@@ -550,11 +886,15 @@ pub(super) enum WatchTask {
     FollowRefs(Option<mpsc::Sender<()>>),
     /// The rebuild that installed this watcher is published: listeners hear of every repository.
     Announce,
-    #[cfg(all(test, target_os = "macos"))]
-    Watched {
-        outside: bool,
-        reply: mpsc::Sender<Vec<(PathBuf, RecursiveMode)>>,
-    },
+    #[cfg(test)]
+    Watched(mpsc::Sender<Vec<(PathBuf, RecursiveMode)>>),
+}
+
+/// A repository a walk met; `done` hears once it is watched.
+pub(super) struct Met {
+    work_tree: PathBuf,
+    git_dir: PathBuf,
+    done: Option<mpsc::Sender<()>>,
 }
 
 const DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(50);
@@ -614,15 +954,28 @@ impl BackgroundWatcher {
                     Err(Error::ThreadPanic)
                 });
                 match created {
-                    Ok((watcher, streams)) => {
-                        let owner = Owner {
+                    Ok((watcher, stream, failed)) => {
+                        let mut owner = Owner {
                             watches: watcher.watches(),
-                            streams,
+                            stream,
                             picker: shared_picker.weaken(),
                             own_work_tree: git_workdir,
+                            own_git_dir: git.as_ref().map(own_git_dir),
                             lost,
+                            held: ahash::AHashMap::new(),
+                            refused: None,
+                            restarted: false,
                             told: Told::default(),
                         };
+                        if let (Some(git), Some(git_dir)) = (&git, owner.own_git_dir.clone()) {
+                            let held = owner.held.entry(git_dir.clone()).or_default();
+                            held.state = own_watches(git, &base_path, fsevents(&base_path));
+                            owner.watch_head(&git_dir);
+                            owner.watches.look([&git.workdir], [&git.workdir]);
+                        }
+                        if let Some(error) = failed.refused {
+                            owner.started(Some(error));
+                        }
                         drop(shared_picker);
                         installed(Ok(watcher));
                         owner.run(task_receiver);
@@ -647,7 +1000,7 @@ impl BackgroundWatcher {
         scm_status_worker: Arc<dyn ScmStatusWorker>,
         tasks: mpsc::Sender<WatchTask>,
         quiet: bool,
-    ) -> Result<(Self, Streams), Error> {
+    ) -> Result<(Self, Option<Debouncer>, Failed), Error> {
         info!(
             "Initializing background watcher for path: {}, mode: {:?}",
             base_path.display(),
@@ -661,11 +1014,9 @@ impl BackgroundWatcher {
             options.enable_home_dir_scanning,
         )?;
 
-        // macOS: always use a single recursive FSEvent stream.
-        // Per-dir NonRecursive watches create one FSEvent stream per dir.
-        // The per-process FSEvent cap is lower than expected in practice
-        // (4096 per process, but FFF usually is running within code editors),
-        // and each failed `watch()` after the cap blocks ~40 ms on kernel retry.
+        // macOS: one recursive FSEvents stream for the tree, and one that all paths outside it
+        // share (see `Tapped`). Each change of a stream's paths starts it again, so a path per
+        // directory is no option.
         // Yes we pay for filtering events on handler phase but it is usable
         //
         // Windows doesn't seem to have a hard cap, but in practice non recursive watching
@@ -678,23 +1029,20 @@ impl BackgroundWatcher {
         let use_recursive = recursive_watch(base_path);
 
         let poll_interval = test_poll_interval(base_path);
-        let fsevents = poll_interval.is_none()
-            && <notify::RecommendedWatcher as Watcher>::kind() == WatcherKind::Fsevent;
-        // Removing a watch restarts the FSEvents stream, so ref watches stay once added there.
+        let fsevents = fsevents(base_path);
+        // Each change of the paths outside the tree starts their FSEvents stream again, so ref
+        // watches, which come and go with their listeners, stay there once added.
         let follows_git = !options.ignore_options.disable_git;
         let refs = RefWatches::new(base_path, use_recursive, git, fsevents, follows_git);
-        let git_workdir = git.map(|git| git.workdir.as_path());
         // The own git dir is watched from the start, so a walk reaching the work tree finds it
         // known, and watches it anew only once it was created again.
         let git_dirs = Arc::new(crate::git_dirs::GitDirs::default());
-        if let Some(workdir) = git_workdir
-            && let Some(git_dir) = git_dir_of(workdir)
-        {
-            git_dirs.register(&git_dir, workdir);
+        if let Some(git) = git {
+            git_dirs.register(&own_git_dir(git), &git.workdir);
         }
 
         let stopped = Arc::new(AtomicBool::new(false));
-        let mut tree = match poll_interval {
+        let mut stream = match poll_interval {
             None => Debouncer::Native(Self::create_debouncer(shared_picker, &stopped, None)?),
             Some(interval) => {
                 info!(?interval, "File watcher uses the polling backend");
@@ -705,24 +1053,16 @@ impl BackgroundWatcher {
                 )?)
             }
         };
-        let mut outside = match fsevents {
-            true => Some(Debouncer::Native(Self::create_debouncer(
-                shared_picker,
-                &stopped,
-                None,
-            )?)),
-            false => None,
-        };
 
         if use_recursive {
-            tree.watch(base_path, RecursiveMode::Recursive)?;
+            stream.watch(base_path, RecursiveMode::Recursive)?;
             info!(
                 "File watcher initialized with single recursive watch on {}",
                 base_path.display(),
             );
         } else {
             // Scans subscribe every directory they walk through `dir_hook`.
-            tree.watch(base_path, RecursiveMode::NonRecursive)?;
+            stream.watch(base_path, RecursiveMode::NonRecursive)?;
             info!(
                 "File watcher initialized with per-directory watches on {}",
                 base_path.display(),
@@ -732,56 +1072,40 @@ impl BackgroundWatcher {
         // changes that affect git status (staging, committing, branch switches, merges, etc).
         // The own git dir may lie outside the tree, as a linked worktree's does.
         let own_git = git
-            .map(|git| {
-                let mut watches: Vec<_> = git_dir_watches(&git.metadata).collect();
-                // A linked worktree's `info`, created later in its main repository's git dir,
-                // appears there: that git dir is watched too, ref listeners or not.
-                let common_dir = super::common_dir_of(&git.metadata);
-                if common_dir.components().ne(git.metadata.components()) {
-                    watches.push(PathOp::watch_non_recursive(common_dir));
-                }
-                watches
-            })
+            .map(|git| own_watches(git, base_path, fsevents))
             .unwrap_or_default();
-        match outside.as_mut() {
-            Some(outside) => {
-                let (inside, mut beyond): (Vec<_>, Vec<_>) =
-                    (own_git.into_iter()).partition(|op| op.as_path().starts_with(base_path));
-                tree.update(inside);
-                beyond.extend(refs.own_targets(shared_picker));
-                outside.update(beyond);
-            }
-            None => {
-                tree.update(own_git);
-            }
-        }
+        let held = |dir: &Path| recursively_in(&own_git, dir);
+        let own_refs = refs.own_targets(shared_picker, held);
+        let mut own_git: Vec<PathOp> = own_git.into_iter().map(watch_op).collect();
+        own_git.extend(own_refs);
+        let covered = |dir: &Path| use_recursive && dir.starts_with(base_path);
+        own_git.retain(|op| !covered(op.as_path()));
+        let failed = stream.update(own_git);
         #[cfg(test)]
         started_stream(base_path);
 
         info!("Background file watcher initialized successfully");
 
-        let (tree, directories) = match use_recursive {
-            true => (Some(tree), None),
-            false => (None, Some(tree)),
+        let (stream, directories) = match use_recursive {
+            true => (Some(stream), None),
+            false => (None, Some(stream)),
         };
-        let streams = Streams { tree, outside };
         let watches = Arc::new(Watches {
             tasks: Mutex::new(Some(tasks)),
             stopped,
             directories: Mutex::new(directories),
             recursive: use_recursive,
-            restarts: fsevents,
+            fsevents,
             refs,
             git_dirs,
             git_status: scm_status_worker,
             base_path: base_path.to_path_buf(),
-            walking: AtomicBool::new(false),
             quiet: AtomicBool::new(quiet),
             follows_git,
             #[cfg(test)]
             queued: AtomicUsize::new(0),
         });
-        Ok((Self { watches }, streams))
+        Ok((Self { watches }, stream, failed))
     }
 
     fn create_debouncer<W: notify::Watcher>(
@@ -804,8 +1128,10 @@ impl BackgroundWatcher {
         let rescans = RescanLog::default();
         let installed = rescans.install_for_next_watcher();
         let debouncer = new_debouncer_opt(
-            DEBOUNCE_TIMEOUT,
-            Some(DEBOUNCE_TIMEOUT / 2), // tick rate for the event span
+            notify_debouncer_full::Config::default()
+                .with_timeout(DEBOUNCE_TIMEOUT)
+                .with_tick_rate(DEBOUNCE_TIMEOUT / 2)
+                .with_notify_config(config),
             move |result: DebounceEventResult| match result {
                 Ok(mut events) => {
                     rescans.merge_into(&mut events);
@@ -832,7 +1158,6 @@ impl BackgroundWatcher {
             // for us because any rename to the file will anyway require the removing from the
             // ordedred index and adding it back with the new name
             NoCache::new(),
-            config,
         );
         drop(installed);
 
@@ -864,12 +1189,11 @@ impl BackgroundWatcher {
             stopped: Arc::default(),
             directories: Mutex::new(None),
             recursive: false,
-            restarts: false,
+            fsevents: false,
             refs: RefWatches::new(base_path, false, None, false, true),
             git_dirs: Arc::default(),
             git_status: crate::scm::ScmBackend::configured().create_worker(Arc::default()),
             base_path: base_path.to_path_buf(),
-            walking: AtomicBool::new(false),
             quiet: AtomicBool::new(false),
             follows_git: false,
             #[cfg(test)]
@@ -883,11 +1207,6 @@ impl BackgroundWatcher {
     // Has listeners hear of every repository the watcher follows, after what it was asked before.
     pub(crate) fn announce(&self) {
         self.send(WatchTask::Announce);
-    }
-
-    // From now on a stream that restarts misses what the walk cannot read for it.
-    pub(crate) fn walk_begins(&self) {
-        self.watches.walking.store(true, Ordering::Release);
     }
 
     // Changes the watched paths off the picker lock, as the ref listeners need.
@@ -1034,16 +1353,8 @@ pub(crate) fn stream_starts(root: &Path) -> usize {
         .count()
 }
 
-// How many starts of a root's native streams began at or after `from`.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn stream_starts_since(root: &Path, from: std::time::Instant) -> usize {
-    (STARTS.lock().iter())
-        .filter(|start| start.root == root && start.began >= from)
-        .count()
-}
-
 // Whether `done` holds within `limit` of the product's time past `from`. The backend's time, up to
-// 300 s, is that of a start under way at `from` and of the first `starts` the product needs after.
+// 120 s, is that of a start under way at `from` and of the first `starts` the product needs after.
 #[cfg(test)]
 pub(crate) fn within_product_time(
     root: &Path,
@@ -1052,7 +1363,7 @@ pub(crate) fn within_product_time(
     starts: usize,
     mut done: impl FnMut() -> bool,
 ) -> bool {
-    let backend_limit = Duration::from_secs(300);
+    let backend_limit = Duration::from_secs(120);
     loop {
         if done() {
             return true;
@@ -1084,27 +1395,13 @@ pub(crate) fn within_product_time(
     }
 }
 
-// Test seam: each path the native streams delivered, when the backend called back with it.
-#[cfg(all(test, target_os = "macos"))]
-static DELIVERED: Mutex<Vec<Delivered>> = Mutex::new(Vec::new());
+// Test seam: the watches of these paths fail, as at the system's limit.
+#[cfg(test)]
+pub(crate) static REFUSED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-#[cfg(all(test, target_os = "macos"))]
-struct Delivered {
-    path: PathBuf,
-    at: std::time::Instant,
-    rescan: bool,
-}
-
-#[cfg(all(test, target_os = "macos"))]
-pub(super) fn record_delivery(event: &notify::Event) {
-    let (at, rescan) = (std::time::Instant::now(), event.need_rescan());
-    let paths = (event.paths.iter()).map(|path| Delivered {
-        path: path.clone(),
-        at,
-        rescan,
-    });
-    DELIVERED.lock().extend(paths);
-}
+// Test seam: the stream outside the tree of each of these roots is refused.
+#[cfg(test)]
+static REFUSED_STREAMS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 // Test seam: paths at or below these never reach the index from a stream, as when FSEvents loses
 // their events; whether anything is left of an event.
@@ -1117,216 +1414,6 @@ pub(super) fn deliverable(event: &mut notify::Event) -> bool {
     let had = !event.paths.is_empty();
     (event.paths).retain(|path| !undelivered.iter().any(|hidden| path.starts_with(hidden)));
     !had || !event.paths.is_empty()
-}
-
-// Test seam: a stream of the test's own on a root, in a child process of the test binary, started
-// before the change and never restarted: it tells a loss by FSEvents from one by this process.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) struct Control {
-    child: std::process::Child,
-    seen: PathBuf,
-    _dir: tempfile::TempDir,
-}
-
-#[cfg(all(test, target_os = "macos"))]
-const CONTROL_ROOT: &str = "FFF_TEST_CONTROL_ROOT";
-#[cfg(all(test, target_os = "macos"))]
-const CONTROL_SEEN: &str = "FFF_TEST_CONTROL_SEEN";
-#[cfg(all(test, target_os = "macos"))]
-const CONTROL_READY: &str = "\0ready";
-
-#[cfg(all(test, target_os = "macos"))]
-impl Control {
-    // Starts the child and waits until its stream runs, as long as a stream of ours may take.
-    fn on(root: &Path) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let seen = dir.path().join("seen");
-        std::fs::write(&seen, "").unwrap();
-        let module = module_path!()
-            .split_once("::")
-            .map_or(module_path!(), |(_, path)| path);
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("{module}::tests::fsevents_control"),
-                "--nocapture",
-            ])
-            .env(CONTROL_ROOT, root)
-            .env(CONTROL_SEEN, &seen)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let control = Self {
-            child,
-            seen,
-            _dir: dir,
-        };
-        let (limit, begun) = (Duration::from_secs(300), std::time::Instant::now());
-        while !control.lines().iter().any(|line| line == CONTROL_READY) {
-            assert!(
-                begun.elapsed() < limit,
-                "the control's stream did not start within {limit:?}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        control
-    }
-
-    fn lines(&self) -> Vec<String> {
-        let read = std::fs::read_to_string(&self.seen).unwrap_or_default();
-        read.lines().map(str::to_owned).collect()
-    }
-
-    fn missed(&self, matches: impl Fn(&Path) -> bool, what: String) -> Missed {
-        let lines = self.lines();
-        let seen: Vec<_> = (lines.iter())
-            .filter(|line| *line != CONTROL_READY)
-            .map(Path::new)
-            .collect();
-        let by_all = !seen.iter().any(|path| matches(path));
-        let whose = match by_all {
-            false => "received it: the product's streams did not",
-            true => "received none of it either: FSEvents lost or withheld it",
-        };
-        let said = format!(
-            "{what}; a stream of the test's own on the root {whose} ({} paths in all)",
-            seen.len()
-        );
-        Missed { by_all, said }
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-impl Drop for Control {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-// The child's side of `Control`: lists each path its stream receives until the test ends it, or
-// its parent is gone.
-#[cfg(all(test, target_os = "macos"))]
-fn run_control(root: &Path, seen: &Path) {
-    use std::io::Write;
-    let parent = std::os::unix::process::parent_id();
-    let file = Mutex::new(std::fs::OpenOptions::new().append(true).open(seen).unwrap());
-    let into = Arc::new(file);
-    let out = Arc::clone(&into);
-    let handler = move |event: notify::Result<notify::Event>| {
-        if let Ok(event) = event {
-            let mut file = out.lock();
-            for path in event.paths {
-                let _ = writeln!(file, "{}", path.display());
-            }
-        }
-    };
-    let mut watcher = notify::RecommendedWatcher::new(handler, Config::default()).unwrap();
-    watcher.watch(root, RecursiveMode::Recursive).unwrap();
-    writeln!(into.lock(), "{CONTROL_READY}").unwrap();
-    while std::os::unix::process::parent_id() == parent {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-// A live delivery the product's streams did not get, and whether the control did not either.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) struct Missed {
-    by_all: bool,
-    said: String,
-}
-
-// Test seam: when a native stream first delivered a path `matches` takes, waited for long, as
-// FSEvents can withhold deliveries for minutes; a failure names what it delivered below `root`.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn delivered(
-    root: &Path,
-    what: &str,
-    matches: impl Fn(&Path) -> bool,
-    control: &Control,
-) -> Result<std::time::Instant, Missed> {
-    let limit = Duration::from_secs(300);
-    let begun = std::time::Instant::now();
-    loop {
-        let delivered = DELIVERED.lock();
-        let first = (delivered.iter()).find(|delivered| matches(&delivered.path));
-        if let Some(first) = first {
-            return Ok(first.at);
-        }
-        if begun.elapsed() >= limit {
-            let meanwhile: Vec<_> = (delivered.iter())
-                .filter(|delivered| delivered.at >= begun && delivered.path.starts_with(root))
-                .map(|delivered| (&delivered.path, delivered.rescan))
-                .collect();
-            let elsewhere = (delivered.iter()).filter(|delivered| delivered.at >= begun);
-            let what = format!("FSEvents delivered nothing of {what} within {limit:?}");
-            let mut missed = control.missed(&matches, what);
-            let below = format!(
-                "; below the root {meanwhile:?}, {} paths in all",
-                elsewhere.count()
-            );
-            missed.said.push_str(&below);
-            return Err(missed);
-        }
-        drop(delivered);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-// Test seam: waits until a native stream of `root` delivers, writing a new file into it each second,
-// as FSEvents can withhold or lose deliveries for minutes; the control then watches what follows.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn until_delivering(root: &Path) -> Control {
-    let control = Control::on(root);
-    let limit = Duration::from_secs(300);
-    let canary = |path: &Path| {
-        path.parent() == Some(root)
-            && (path.file_name()).is_some_and(|name| name.to_string_lossy().starts_with(".canary-"))
-    };
-    let mut written = 0;
-    retried_while_lost(|_| {
-        let begun = std::time::Instant::now();
-        while begun.elapsed() < limit {
-            std::fs::write(root.join(format!(".canary-{written}")), "").unwrap();
-            written += 1;
-            let at = std::time::Instant::now();
-            while at.elapsed() < Duration::from_secs(1) {
-                if DELIVERED
-                    .lock()
-                    .iter()
-                    .any(|delivered| canary(&delivered.path))
-                {
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        let what = format!(
-            "FSEvents delivered nothing to the streams of {}",
-            root.display()
-        );
-        Err(control.missed(canary, format!("{what} within {limit:?}")))
-    });
-    control
-}
-
-// Runs `attempt` again, up to three times in all, while FSEvents lost its delivery for every
-// client, as it does under load; a delivery only the product's streams missed fails at once.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn retried_while_lost<T>(mut attempt: impl FnMut(usize) -> Result<T, Missed>) -> T {
-    let mut lost = Vec::new();
-    for count in 1..=3 {
-        match attempt(count) {
-            Ok(done) => return done,
-            Err(missed) if missed.by_all => {
-                eprintln!("attempt {count} of 3 lost: {}", missed.said);
-                lost.push(format!("attempt {count}: {}", missed.said));
-            }
-            Err(missed) => panic!("{}", missed.said),
-        }
-    }
-    panic!("{} attempts, each lost: {}", lost.len(), lost.join(" | "))
 }
 
 // Test seam: each task of the owner threads, in order.
@@ -1393,16 +1480,17 @@ fn handled(watches: &Arc<Watches>, task: &WatchTask) -> usize {
     let number = TASKS.fetch_add(1, Ordering::SeqCst) + 1;
     let kind = match task {
         WatchTask::NewRepository(_) => "NewRepository",
-        WatchTask::WatchRepository { .. } => "WatchRepository",
-        WatchTask::NewGitLog(..) => "NewGitLog",
+        WatchTask::WatchRepositories(_) => "WatchRepositories",
+        WatchTask::FollowHead(..) => "FollowHead",
+        WatchTask::TakeBack => "TakeBack",
+        WatchTask::StartAgain => "StartAgain",
         WatchTask::NewGitInfo(_) => "NewGitInfo",
         // An announcement's, which names the work trees it announced.
         WatchTask::SyncRefs(told) if !told.is_empty() => "SyncRefs naming",
         WatchTask::SyncRefs(_) => "SyncRefs",
         WatchTask::FollowRefs(_) => "FollowRefs",
         WatchTask::Announce => "Announce",
-        #[cfg(target_os = "macos")]
-        WatchTask::Watched { .. } => "Watched",
+        WatchTask::Watched(_) => "Watched",
     };
     HANDLED.lock().push(Handled {
         task: number,
@@ -1472,6 +1560,12 @@ static PANICKING_STARTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) fn panicking_stream_starts_for(root: &Path) {
     PANICKING_STARTS.lock().push(root.to_path_buf());
+}
+
+#[cfg(test)]
+fn started_by(watches: &Watches, stream: Option<&Debouncer>, ops: &[PathOp]) -> bool {
+    let directories = watches.directories.lock();
+    (stream.or(directories.as_ref())).is_some_and(|stream| stream.starts_stream(ops))
 }
 
 #[cfg(test)]
@@ -1583,7 +1677,7 @@ impl DirSubscriptions {
     }
 
     // Records work tree `dir`'s git dir and watches it if new or replaced, never again, as a
-    // polling snapshot loses what changed since; the walk waits unless a stream restarts for it.
+    // polling snapshot loses what changed since; the walk waits unless streams start slowly.
     fn watch_git_state(&self, dir: &Path) {
         let Some(git_dir) = git_dir_of(dir) else {
             return;
@@ -1592,19 +1686,17 @@ impl DirSubscriptions {
             return;
         }
         let work_tree = dir.to_path_buf();
-        if self.watches.restarts {
-            let done = None;
-            self.watches.send(WatchTask::WatchRepository {
+        let met = |done| {
+            WatchTask::WatchRepositories(vec![Met {
                 work_tree,
                 git_dir,
                 done,
-            });
+            }])
+        };
+        if self.watches.fsevents {
+            self.watches.send(met(None));
         } else {
-            self.watches.ask(|done| WatchTask::WatchRepository {
-                work_tree,
-                git_dir,
-                done: Some(done),
-            });
+            self.watches.ask(|done| met(Some(done)));
         }
     }
 }
@@ -1633,14 +1725,58 @@ pub(crate) fn is_git_dir(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && (dir.join("objects").is_dir() || dir.join("commondir").is_file())
 }
 
-// The git state of a repository lives in its git dir and its log.
-// A repository's exclude file, in its common dir's `info`, holds rules for its whole work tree.
-fn git_dir_watches(git_dir: &Path) -> impl Iterator<Item = PathOp> {
-    let info = super::common_dir_of(git_dir).join("info");
-    [git_dir.to_path_buf(), git_dir.join("logs"), info]
-        .into_iter()
-        .filter(|dir| dir.is_dir())
-        .map(PathOp::watch_non_recursive)
+// Whether one of `watches` tells all that happens in `dir`.
+fn recursively_in(watches: &[(PathBuf, RecursiveMode)], dir: &Path) -> bool {
+    (watches.iter()).any(|(path, mode)| *mode == RecursiveMode::Recursive && dir.starts_with(path))
+}
+
+fn watch_op((path, mode): (PathBuf, RecursiveMode)) -> PathOp {
+    PathOp::Watch(path, notify::WatchPathConfig::new(mode))
+}
+
+// Whether FSEvents watches the index of `base_path`.
+fn fsevents(base_path: &Path) -> bool {
+    test_poll_interval(base_path).is_none()
+        && <notify::RecommendedWatcher as Watcher>::kind() == WatcherKind::Fsevent
+}
+
+// What is watched for the git state of a repository, beside where HEAD's ref shows (`GitDirs`): its
+// git dir, and in its common dir `info`, whose exclude file holds rules for its whole work tree.
+// On FSEvents the whole common dir as one path, of which `Tapped` passes on what tells of a
+// repository: each change of the paths starts the stream again, and no branch or worktree brings one.
+fn git_state_watches(
+    git_dir: &Path,
+    base_path: &Path,
+    fsevents: bool,
+    with_common_dir: bool,
+) -> Vec<(PathBuf, RecursiveMode)> {
+    let common_dir = super::common_dir_of(git_dir);
+    // A bare repository may hold its worktrees, the tree among them, which has its own stream.
+    if fsevents && !base_path.starts_with(&common_dir) {
+        return vec![(common_dir, RecursiveMode::Recursive)];
+    }
+    let mut dirs = vec![git_dir.to_path_buf(), common_dir.join("info")];
+    if with_common_dir && common_dir.components().ne(git_dir.components()) {
+        dirs.push(common_dir);
+    }
+    dirs.retain(|dir| dir.is_dir());
+    let flat = |dir| (dir, RecursiveMode::NonRecursive);
+    dirs.into_iter().map(flat).collect()
+}
+
+// The index's own repository's. A linked worktree's `info`, created later in its main repository's
+// git dir, appears there: that git dir is watched too, ref listeners or not.
+fn own_watches(
+    git: &ScmWorkspace,
+    base_path: &Path,
+    fsevents: bool,
+) -> Vec<(PathBuf, RecursiveMode)> {
+    git_state_watches(&git.metadata, base_path, fsevents, true)
+}
+
+// The git dir the index's own repository is registered by, which a `.git` symlink only leads to.
+fn own_git_dir(git: &ScmWorkspace) -> PathBuf {
+    git_dir_of(&git.workdir).unwrap_or_else(|| git.metadata.clone())
 }
 
 // The git dir of a repository whose work tree is `dir`: its `.git` directory, or the one
@@ -1849,7 +1985,7 @@ mod tests {
         ] {
             assert!(!affects_worktree_state(Path::new(nested)), "{nested}");
         }
-        let affecting = ["index", "index.lock", "HEAD", "logs/HEAD", "MERGE_HEAD"];
+        let affecting = ["index", "index.lock", "HEAD", "MERGE_HEAD"];
         for p in affecting {
             assert!(
                 is_dotgit_change_affecting_status(&git_dir.join(p), repo),
@@ -1857,8 +1993,9 @@ mod tests {
             );
         }
 
-        // Ref-only updates (fetch/push/tags) and commit scratch files must not.
+        // Refs (fetch/push/tags), HEAD's own followed apart, logs and commit scratch files must not.
         let non_affecting = [
+            "logs/HEAD",
             "refs/heads/main",
             "refs/heads/main.lock",
             "logs/refs/remotes/origin/main",
@@ -2207,24 +2344,6 @@ mod tests {
         );
     }
 
-    // A covered repository's first log in one batch with `logs/HEAD`: the batch announces it,
-    // and the log's task does not again.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    #[test]
-    fn a_first_log_with_its_head_in_one_batch_is_announced_once() {
-        assert_eq!(first_log_announcements(&["logs", "logs/HEAD"]), 1);
-    }
-
-    // A first log of remote-tracking refs alone is announced by the log's task, as before.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    #[test]
-    fn a_first_remote_tracking_log_alone_is_announced_by_its_task() {
-        assert_eq!(
-            first_log_announcements(&["logs", "logs/refs/remotes/origin/main"]),
-            1
-        );
-    }
-
     #[test]
     fn an_outside_common_dir_watched_for_refs_is_no_git_state() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2367,24 +2486,28 @@ mod tests {
             .unwrap();
         let (shared_picker, watcher) = native_picker(&linked, 3);
         let watches = watcher.watches;
-        let paths = |outside: bool| watches.watched_paths(outside);
+        let paths = |outside: bool| -> Vec<(PathBuf, RecursiveMode)> {
+            (watches.watched_paths().into_iter())
+                .filter(|(path, _)| path.starts_with(&linked) != outside)
+                .collect()
+        };
 
         // The walk met the nested worktree's git dir, outside the tree, after the setup.
         assert_eq!(paths(false), [(linked.clone(), RecursiveMode::Recursive)]);
         let _refs = shared_picker.subscribe_ref_changes(&linked, |_| {});
         assert_eq!(paths(false), [(linked.clone(), RecursiveMode::Recursive)]);
         let outside: Vec<_> = paths(true).into_iter().map(|(path, _)| path).collect();
-        for git_dir in [main.join(".git/refs"), other.join(".git/refs")] {
+        for git_dir in [main.join(".git"), other.join(".git")] {
             let git_dir = crate::path_utils::canonicalize(git_dir).unwrap();
             assert!(outside.contains(&git_dir), "{git_dir:?} in {outside:?}");
         }
     }
 
-    // The outside stream restarts after the walk for a repository met then; what it may have
-    // missed meanwhile is recovered on the watcher's thread.
+    // A repository met after the walk starts the stream it shares again: the ones watched already
+    // are told of nothing, as nothing of theirs changed, and their changes keep coming.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_restarted_outside_stream_recovers_what_it_may_have_missed() {
+    fn a_repository_added_outside_the_tree_tells_nothing_of_the_others() {
         let tmp = tempfile::tempdir().unwrap();
         let root = crate::path_utils::canonicalize(tmp.path()).unwrap();
         let (main, other) = (root.join("main"), root.join("other"));
@@ -2396,96 +2519,55 @@ mod tests {
         });
         let linked = root.join("linked");
         repos[0].worktree("linked", &linked, None).unwrap();
-        repos[1]
-            .worktree("nested", &linked.join("nested"), None)
-            .unwrap();
-        // A repository whose git dir, outside the index, has neither refs nor logs yet.
-        let lone = root.join("lone.git");
-        std::fs::create_dir_all(lone.join("objects")).unwrap();
-        std::fs::write(lone.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::create_dir(linked.join("lone")).unwrap();
-        let gitlink = format!("gitdir: {}\n", lone.display());
-        std::fs::write(linked.join("lone/.git"), gitlink).unwrap();
-        let (shared_picker, watcher) = native_picker(&linked, 3);
-        let (state_sender, state) = mpsc::channel::<PathBuf>();
-        let _state = shared_picker
-            .subscribe_repository_state(move |root| state_sender.send(root.to_path_buf()).unwrap());
-        let (sender, heard) = mpsc::channel::<PathBuf>();
-        let _refs = shared_picker.subscribe_ref_changes(&linked, move |root| {
-            sender.send(root.to_path_buf()).unwrap()
-        });
+        crate::watch::fsevents::Witness::of(&root).caught_up();
+        let (shared_picker, watcher) = native_picker(&linked, 2);
+        let _refs = shared_picker.subscribe_ref_changes(&linked, |_| {});
         let git_status = (shared_picker.read().unwrap().as_ref())
             .map(|picker| Arc::clone(&picker.scm_status_worker))
             .unwrap();
-        drain(&state);
-        drain(&heard);
-        let status_rescans = git_status.full_rescans_requested();
-
-        std::fs::create_dir_all(lone.join("refs/heads")).unwrap();
-        std::fs::create_dir(lone.join("logs")).unwrap();
-        repos[1]
-            .worktree("fresh", &linked.join("fresh"), None)
-            .unwrap();
-        (watcher.dir_hook().unwrap())(&linked.join("fresh"));
-
-        // The watcher's thread may restart the stream for the new worktree first: the same is
-        // recovered. The window counts from the end of its restarts, run one task at a time.
-        let outside_watched = || watcher.watches.watched_paths(true);
-        let work_trees = [linked.clone(), linked.join("nested")];
-        let (mut announced, mut told) = (Vec::new(), Vec::new());
-        let window = Duration::from_secs(10);
-        let mut deadline = Instant::now() + window;
-        // However long the restarts take, the wait ends, and what was seen by then is asserted.
-        let limit = Instant::now() + Duration::from_secs(120);
-        loop {
-            if watcher.watches.busy() {
-                deadline = Instant::now() + window;
-            }
-            announced.extend(drain(&state));
-            told.extend(drain(&heard));
-            let mut recovered = work_trees
-                .iter()
-                .all(|work_tree| announced.contains(work_tree))
-                && told.contains(&linked)
-                && told.contains(&linked.join("lone"))
-                && git_status.full_rescans_requested() > status_rescans
-                && watcher.watches.refs.watched().contains(&lone.join("refs"));
-            if recovered {
-                // The query waits behind the tasks queued before it, restarts included.
-                let asked = Instant::now();
-                recovered = (outside_watched().iter()).any(|(path, _)| *path == lone.join("logs"));
-                deadline += asked.elapsed();
-            }
-            if recovered || Instant::now() >= deadline.min(limit) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        let idle = || {
+            within(Instant::now(), Duration::from_secs(60), || {
+                !watcher.watches.busy()
+            })
+        };
+        assert!(idle());
+        let since = TASKS.load(Ordering::SeqCst);
+        let fresh = linked.join("fresh");
+        repos[1].worktree("fresh", &fresh, None).unwrap();
+        (watcher.dir_hook().unwrap())(&fresh);
+        assert!(idle());
+        let told = |told: &Mutex<Vec<(usize, PathBuf)>>| -> Vec<PathBuf> {
+            (told.lock().iter())
+                .filter(|(task, work_tree)| *task > since && work_tree.starts_with(&linked))
+                .map(|(_, work_tree)| work_tree.clone())
+                .collect()
+        };
+        assert!(told(&REPOSITORIES_TOLD).contains(&fresh));
+        for told in [told(&REPOSITORIES_TOLD), told(&REFS_TOLD)] {
+            assert!(!told.contains(&linked), "{told:?}");
         }
-        for work_tree in &work_trees {
-            assert!(
-                announced.contains(work_tree),
-                "{work_tree:?} in {announced:?}"
-            );
-        }
-        assert!(told.contains(&linked), "{told:?}");
-        assert!(
-            told.contains(&linked.join("lone")),
-            "its refs appeared: {told:?}"
-        );
-        assert!(git_status.full_rescans_requested() > status_rescans);
-        assert!(watcher.watches.refs.watched().contains(&lone.join("refs")));
-        let watched = outside_watched();
-        assert!(
-            watched.iter().any(|(path, _)| *path == lone.join("logs")),
-            "{watched:?}"
+        // The linked worktree's branch still moves in that stream.
+        let status_reads = git_status.full_rescans_requested();
+        let head = repos[0].head().unwrap().peel_to_commit().unwrap();
+        let (signature, tree) = (head.author(), head.tree().unwrap());
+        let branch = crate::path_utils::canonicalize(main.join(".git/refs/heads/linked")).unwrap();
+        crate::watch::fsevents::Witness::of(&main).until_heard(
+            || "the status read after the branch moved".to_owned(),
+            |n| {
+                let next = format!("next {n}");
+                let next = repos[0].commit(None, &signature, &signature, &next, &tree, &[&head]);
+                (repos[0].reference("refs/heads/linked", next.unwrap(), true, "moved")).unwrap();
+                branch.clone()
+            },
+            || git_status.full_rescans_requested() > status_reads,
         );
     }
 
-    // A ref store that appears outside the tree is watched by a task that restarts the outside
-    // stream: ref listeners hear once of each work tree its recovery and its own plan found.
+    // A ref store that appears outside the tree is followed from one task: ref listeners hear once
+    // of its work tree in it.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_task_that_restarts_the_outside_stream_tells_each_work_tree_once() {
+    fn a_task_that_watches_a_new_ref_store_tells_its_work_tree_once() {
         let tmp = tempfile::tempdir().unwrap();
         let root = crate::path_utils::canonicalize(tmp.path()).unwrap();
         let main = root.join("main");
@@ -2501,7 +2583,7 @@ mod tests {
         std::fs::create_dir(linked.join("lone")).unwrap();
         let gitlink = format!("gitdir: {}\n", lone.display());
         std::fs::write(linked.join("lone/.git"), gitlink).unwrap();
-        let (shared_picker, watcher) = native_picker(&linked, 3);
+        let (shared_picker, watcher) = native_picker(&linked, 2);
         let _refs = shared_picker.subscribe_ref_changes(&linked, |_| {});
         let idle = || {
             let deadline = Instant::now() + Duration::from_secs(60);
@@ -2521,7 +2603,11 @@ mod tests {
         let answer = shared_picker.apply_reported_changes(&SharedFrecency::noop(), refs);
         assert_eq!(answer, crate::ReportedChanges::Applied);
         let watched = within_product_time(&linked, reported, Duration::from_secs(10), 1, || {
-            watcher.watches.refs.watched().contains(&lone.join("refs"))
+            watcher
+                .watches
+                .refs
+                .delivered()
+                .contains(&lone.join("refs"))
         });
         assert!(watched, "the new ref store is not watched within 10 s");
         idle();
@@ -2529,18 +2615,571 @@ mod tests {
             .filter(|(task, work_tree)| *task > since && work_tree.starts_with(&linked))
             .cloned()
             .collect();
-        for work_tree in [linked.clone(), linked.join("lone")] {
-            let mut tasks: Vec<_> = (told.iter())
-                .filter(|(_, known)| *known == work_tree)
-                .map(|(task, _)| *task)
+        let work_tree = linked.join("lone");
+        let mut tasks: Vec<_> = (told.iter())
+            .filter(|(_, known)| *known == work_tree)
+            .map(|(task, _)| *task)
+            .collect();
+        let times = tasks.len();
+        tasks.dedup();
+        assert!(times > 0, "{work_tree:?} was not told: {told:?}");
+        assert_eq!(
+            tasks.len(),
+            times,
+            "{work_tree:?} twice in a task: {told:?}"
+        );
+    }
+
+    // HEAD names another branch and its event is lost: the recovery follows the new one.
+    #[test]
+    fn a_head_that_moved_unseen_is_followed_once_the_loss_is_told() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        let repo = git2::Repository::init(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "a").unwrap();
+        commit(&repo);
+        let (shared_picker, _) = polled_picker(&base);
+        let watches = shared_picker.installed_watches().unwrap();
+        let idle = || within(Instant::now(), Duration::from_secs(30), || !watches.busy());
+        let git_dir = base.join(".git");
+        UNDELIVERED.lock().push(git_dir.join("HEAD"));
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/topic/new\n").unwrap();
+        let lost = Event::new(EventKind::Other)
+            .set_flag(notify::event::Flag::Rescan)
+            .add_path(git_dir.clone());
+        shared_picker.feed(None, vec![DebouncedEvent::new(lost, Instant::now())]);
+        assert!(idle(), "the watcher's thread is still busy");
+
+        let (sender, heard) = mpsc::channel::<PathBuf>();
+        let _state = shared_picker
+            .subscribe_repository_state(move |root| sender.send(root.to_path_buf()).unwrap());
+        std::fs::create_dir_all(git_dir.join("refs/heads/topic")).unwrap();
+        let head = repo.revparse_single("refs/heads/topic/new").err();
+        assert!(head.is_some(), "the branch is unborn");
+        let old = std::fs::read_dir(git_dir.join("refs/heads")).unwrap();
+        let old = (old.flatten().map(|entry| entry.path())).find(|path| path.is_file());
+        std::fs::copy(old.unwrap(), git_dir.join("refs/heads/topic/new")).unwrap();
+        let told = heard.recv_timeout(Duration::from_secs(30));
+        assert_eq!(told.expect("the new branch is followed"), base);
+    }
+
+    // However many repositories have their git dir outside the tree, their streams are one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn repositories_outside_the_tree_share_one_stream() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        let (tree, main) = (root.join("tree"), root.join("main"));
+        std::fs::create_dir(&tree).unwrap();
+        let repo = git2::Repository::init(&main).unwrap();
+        std::fs::write(main.join("file.txt"), "a").unwrap();
+        commit(&repo);
+        for n in 0..6 {
+            let name = format!("wt{n}");
+            repo.worktree(&name, &tree.join(&name), None).unwrap();
+        }
+        let (shared_picker, watcher) = native_picker(&tree, 13);
+        let streams = || crate::watch::rescan_tap::streams_of(&tree);
+        let idle = || {
+            within(Instant::now(), Duration::from_secs(60), || {
+                !watcher.watches.busy()
+            })
+        };
+        assert!(idle(), "the watcher's thread stays busy");
+        assert_eq!(streams(), 2, "after the walk");
+        for n in 6..9 {
+            let name = format!("wt{n}");
+            repo.worktree(&name, &tree.join(&name), None).unwrap();
+            let reported = vec![tree.join(&name)];
+            shared_picker.apply_reported_changes(&SharedFrecency::noop(), reported);
+        }
+        assert!(idle(), "the watcher's thread stays busy");
+        assert_eq!(streams(), 2, "after three more");
+        let git_dirs = shared_picker.registered_git_dirs();
+        assert_eq!(git_dirs.len(), 9, "each is followed");
+    }
+
+    // The stream all repositories outside the tree share starts again for a new one, and can lose
+    // what changes then: who looks otherwise than last told is told, once, and nobody else.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_change_lost_while_the_shared_stream_starts_again_is_told_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        let tree = root.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let repos = ["lost", "still", "second", "third"].map(|name| {
+            let repo = git2::Repository::init(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("file.txt"), "a").unwrap();
+            commit(&repo);
+            repo
+        });
+        let add = |at: usize, name: &str| {
+            repos[at].worktree(name, &tree.join(name), None).unwrap();
+        };
+        add(0, "lost");
+        add(1, "still");
+        crate::watch::fsevents::Witness::of(&root).caught_up();
+        let (_picker, watcher) = native_picker(&tree, 2);
+        let idle = || {
+            within(Instant::now(), Duration::from_secs(60), || {
+                !watcher.watches.busy()
+            })
+        };
+        assert!(idle());
+        let told_since = |since: usize| -> Vec<PathBuf> {
+            (REPOSITORIES_TOLD.lock().iter())
+                .filter(|(task, work_tree)| *task > since && work_tree.starts_with(&tree))
+                .map(|(_, work_tree)| work_tree.clone())
+                .collect()
+        };
+        UNDELIVERED.lock().push(root.join("lost"));
+        let head = repos[0].head().unwrap().peel_to_commit().unwrap();
+        let (author, content) = (head.author(), head.tree().unwrap());
+        let next = repos[0].commit(None, &author, &author, "next", &content, &[&head]);
+        (repos[0].reference("refs/heads/lost", next.unwrap(), true, "moved")).unwrap();
+        for (at, name, others) in [(2, "second", vec!["lost"]), (3, "third", vec![])] {
+            let since = TASKS.load(Ordering::SeqCst);
+            add(at, name);
+            (watcher.dir_hook().unwrap())(&tree.join(name));
+            assert!(idle());
+            let mut told = told_since(since);
+            told.retain(|work_tree| *work_tree != tree.join(name));
+            let others: Vec<_> = others.into_iter().map(|name| tree.join(name)).collect();
+            assert_eq!(told, others, "told with {name}");
+        }
+    }
+
+    // An index of `tree`, whose worktrees `names`, each of a repository of its own outside the
+    // tree, are followed. No event of these repositories arrives from a stream: a test reports the
+    // changes that are heard, and the others are lost.
+    #[cfg(target_os = "macos")]
+    struct Outside {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        tree: PathBuf,
+        picker: SharedFilePicker,
+        watches: Arc<Watches>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Outside {
+        fn of(names: &[&str]) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = crate::path_utils::canonicalize(tmp.path()).unwrap();
+            let tree = root.join("tree");
+            std::fs::create_dir(&tree).unwrap();
+            UNDELIVERED.lock().push(root.join("repos"));
+            // Without a watcher yet, which `add` tells of its worktree.
+            for name in names {
+                Self::create(&root, name);
+            }
+            let (picker, watcher) = native_picker(&tree, 2);
+            let watches = watcher.watches;
+            let outside = Self {
+                _tmp: tmp,
+                root,
+                tree,
+                picker,
+                watches,
+            };
+            outside.idle();
+            outside
+        }
+
+        fn create(root: &Path, name: &str) {
+            let repo = git2::Repository::init(root.join("repos").join(name)).unwrap();
+            std::fs::write(root.join("repos").join(name).join("file.txt"), "a").unwrap();
+            commit(&repo);
+            (repo.worktree(name, &root.join("tree").join(name), None)).unwrap();
+        }
+
+        fn git_dir(&self, name: &str) -> PathBuf {
+            self.root.join("repos").join(name).join(".git")
+        }
+
+        fn idle(&self) {
+            let idle = within(Instant::now(), Duration::from_secs(60), || {
+                !self.watches.busy()
+            });
+            assert!(idle, "the watcher's thread stays busy");
+        }
+
+        fn report(&self, path: PathBuf) {
+            (self.picker).apply_reported_changes(&SharedFrecency::noop(), vec![path]);
+            self.idle();
+        }
+
+        // Adds the worktree of a new repository, which starts the shared stream again.
+        fn add(&self, name: &str) {
+            Self::create(&self.root, name);
+            self.report(self.tree.join(name));
+        }
+
+        // A file staged in a worktree writes its `index`, which is returned.
+        fn stage(&self, name: &str) -> PathBuf {
+            let repo = git2::Repository::open(self.tree.join(name)).unwrap();
+            std::fs::write(self.tree.join(name).join("staged.txt"), "staged").unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("staged.txt")).unwrap();
+            index.write().unwrap();
+            self.git_dir(name)
+                .join("worktrees")
+                .join(name)
+                .join("index")
+        }
+
+        // The refs that all worktrees of a repository share change.
+        fn pack(&self, name: &str) -> PathBuf {
+            let packed = self.git_dir(name).join("packed-refs");
+            std::fs::write(&packed, "# pack-refs with: peeled fully-peeled sorted \n").unwrap();
+            packed
+        }
+
+        // The repositories outside the tree by name, once for each path watched for them.
+        fn followed(&self) -> Vec<String> {
+            let repos = self.root.join("repos");
+            let watched = self.watches.watched_paths().into_iter();
+            let mut names: Vec<_> = watched
+                .filter_map(|(path, _)| {
+                    let inside = path.strip_prefix(&repos).ok()?;
+                    Some(inside.iter().next()?.to_str()?.to_owned())
+                })
                 .collect();
-            let times = tasks.len();
-            tasks.dedup();
-            assert!(times > 0, "{work_tree:?} was not told: {told:?}");
+            names.sort();
+            names
+        }
+
+        // How often the stream outside the tree was started again by itself.
+        fn started_again(&self) -> usize {
+            (HANDLED.lock().iter())
+                .filter(|handled| handled.root == self.tree && handled.kind == "StartAgain")
+                .count()
+        }
+
+        // How often `name` was told since the task numbered `since`: its state and its refs.
+        fn told(&self, name: &str, since: usize) -> (usize, usize) {
+            let work_tree = self.tree.join(name);
+            let times =
+                |told: Vec<PathBuf>| told.iter().filter(|known| **known == work_tree).count();
+            (tasks_told(&self.tree, since).into_iter()).fold((0, 0), |(state, refs), task| {
+                (state + times(task.repositories), refs + times(task.refs))
+            })
+        }
+    }
+
+    // One half of what a repository tells is lost, its state or its refs, and then the other half
+    // is heard. That one is known then; the lost one is still told once the stream started again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_change_lost_beside_one_that_was_heard_is_told_once_the_stream_starts_again() {
+        let outside = Outside::of(&["index", "refs"]);
+        let _refs = (outside.picker).subscribe_ref_changes(&outside.tree, |_| {});
+        outside.stage("index");
+        outside.report(outside.pack("index"));
+        outside.pack("refs");
+        outside.report(outside.stage("refs"));
+        let since = tasks_started();
+        outside.add("next");
+        assert_eq!(outside.told("index", since), (1, 0), "a lost `index`");
+        assert_eq!(outside.told("refs", since), (0, 1), "a lost ref");
+        let since = tasks_started();
+        outside.add("last");
+        for name in ["index", "refs"] {
+            assert_eq!(outside.told(name, since), (0, 0), "{name} again");
+        }
+    }
+
+    // Refs that changed while nobody listened to them are no news to who listens later.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_ref_listener_hears_nothing_of_what_changed_before_it() {
+        let outside = Outside::of(&["one"]);
+        outside.report(outside.pack("one"));
+        let _refs = (outside.picker).subscribe_ref_changes(&outside.tree, |_| {});
+        let since = tasks_started();
+        outside.add("next");
+        assert_eq!(outside.told("one", since), (0, 0));
+    }
+
+    // A ref listener that comes while the walk's repositories still wait to be watched adds nothing to
+    // the one path of each.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_ref_listener_adds_no_path_to_a_repository_that_waits() {
+        let outside = Outside::of(&["one"]);
+        for name in ["two", "six"] {
+            Outside::create(&outside.root, name);
+            let git_dir = outside.git_dir(name).join("worktrees").join(name);
+            (outside.watches.git_dirs).register(&git_dir, &outside.tree.join(name));
+        }
+        let _refs = (outside.picker).subscribe_ref_changes(&outside.tree, |_| {});
+        assert_eq!(outside.followed(), ["one", "six", "two"]);
+    }
+
+    // The `info` of a repository appears: the repository's one path takes it in, watched already or
+    // still to be.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_info_gets_no_path_of_its_own() {
+        let outside = Outside::of(&["one"]);
+        Outside::create(&outside.root, "two");
+        let git_dir = outside.git_dir("two").join("worktrees/two");
+        (outside.watches.git_dirs).register(&git_dir, &outside.tree.join("two"));
+        for name in ["one", "two"] {
+            std::fs::create_dir_all(outside.git_dir(name).join("info")).unwrap();
+            outside.report(outside.git_dir(name).join("info"));
+        }
+        let _refs = (outside.picker).subscribe_ref_changes(&outside.tree, |_| {});
+        assert_eq!(outside.followed(), ["one", "two"]);
+    }
+
+    // The system refuses the stream outside the tree: it is tried again until it runs, and what
+    // changed meanwhile is told once then.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_stream_outside_the_tree_is_started_again_by_itself() {
+        let outside = Outside::of(&["one", "two"]);
+        REFUSED_STREAMS.lock().push(outside.tree.clone());
+        let since = tasks_started();
+        outside.add("new");
+        outside.stage("one");
+        // Between two tries, so that the next one is not refused.
+        let before = loop {
+            let mut refused = REFUSED_STREAMS.lock();
+            if !outside.watches.busy() {
+                refused.retain(|root| *root != outside.tree);
+                break outside.started_again();
+            }
+            drop(refused);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // The first of them was that of the new repository.
+        let refusals = before as u32 + 1;
+        let limit = pause_after_refusals(refusals) + Duration::from_secs(20);
+        let started = within(Instant::now(), limit, || outside.started_again() > before);
+        assert!(started, "it is not tried again");
+        // Refused once more, it would be tried after the next pause.
+        std::thread::sleep(pause_after_refusals(refusals + 1) + Duration::from_secs(1));
+        assert_eq!(outside.started_again(), before + 1, "the stream runs");
+        assert_eq!(outside.told("one", since), (1, 0));
+        assert_eq!(outside.followed(), ["new", "one", "two"]);
+    }
+
+    // The system refuses a stream of more than 4096 paths. A repository that went before it was
+    // watched fails in the next update, of which notify tells that alone: the refused stream is
+    // asked for again all the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_stream_is_started_again_though_a_repository_went() {
+        let outside = Outside::of(&["one"]);
+        let watch = |name: &str| {
+            let (git_dir, work_tree) = (outside.git_dir(name), outside.tree.join(name));
+            (outside.watches.git_dirs).register(&git_dir, &work_tree);
+            WatchTask::WatchRepositories(vec![Met {
+                work_tree,
+                git_dir,
+                done: None,
+            }])
+        };
+        let mut met = Vec::new();
+        for at in 0..4096 {
+            let name = format!("met{at}");
+            std::fs::create_dir_all(outside.git_dir(&name)).unwrap();
+            met.push(watch(&name));
+        }
+        // Its task watches every repository that is known.
+        outside.watches.send(met.pop().unwrap());
+        outside.idle();
+        outside.watches.send(watch("gone"));
+        outside.idle();
+        let before = outside.started_again();
+        let again = within(Instant::now(), Duration::from_secs(30), || {
+            outside.started_again() > before
+        });
+        assert!(again, "it is not tried again");
+    }
+
+    // An index of `base` that polls, with a watch per directory as on Linux.
+    fn per_directory_picker(base: &Path) -> (SharedFilePicker, Arc<Watches>) {
+        watch_per_directory_for(base);
+        let (shared_picker, _) = polled_picker(base);
+        let watches = shared_picker.installed_watches().unwrap();
+        (shared_picker, watches)
+    }
+
+    // Reports a change of `path` and returns the paths watched once it is handled.
+    fn watched_after(picker: &SharedFilePicker, watches: &Watches, path: PathBuf) -> Vec<PathBuf> {
+        picker.apply_reported_changes(&SharedFrecency::noop(), vec![path]);
+        let idle = within(Instant::now(), Duration::from_secs(30), || !watches.busy());
+        assert!(idle, "the watcher's thread stays busy");
+        let mut paths: Vec<_> = (watches.watched_paths().into_iter())
+            .map(|(path, _)| path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn head_names(git_dir: &Path, branch: &str) -> PathBuf {
+        let head = git_dir.join("HEAD");
+        std::fs::write(&head, format!("ref: refs/heads/{branch}\n")).unwrap();
+        head
+    }
+
+    // Each branch `a/b` lies in a directory of its own, watched only while HEAD names it.
+    #[test]
+    fn a_branch_s_directory_is_watched_only_while_head_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        let repo = git2::Repository::init(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "a").unwrap();
+        commit(&repo);
+        let git_dir = base.join(".git");
+        let first = std::fs::read_to_string(git_dir.join("HEAD")).unwrap();
+        let first = first.trim().rsplit('/').next().unwrap().to_owned();
+        let (picker, watches) = per_directory_picker(&base);
+        let before = watched_after(&picker, &watches, git_dir.join("HEAD"));
+        assert!(before.contains(&git_dir.join("refs/heads")), "{before:?}");
+        for n in 0..20 {
+            let dir = git_dir.join(format!("refs/heads/agent{n}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::copy(git_dir.join("refs/heads").join(&first), dir.join("task")).unwrap();
+            let head = head_names(&git_dir, &format!("agent{n}/task"));
+            let watched = watched_after(&picker, &watches, head);
+            assert!(watched.contains(&dir), "{n}: {watched:?}");
+            assert_eq!(watched.len(), before.len(), "{n}: {watched:?}");
+        }
+        let head = head_names(&git_dir, &first);
+        assert_eq!(watched_after(&picker, &watches, head), before);
+    }
+
+    // Linux tells of a directory's own removal once nobody holds it open, so also after the git dir of
+    // a worktree removed and added again is watched: it stays watched.
+    #[test]
+    fn a_late_removal_of_a_git_dir_that_is_back_leaves_it_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        let (tree, main) = (root.join("tree"), root.join("main"));
+        std::fs::create_dir(&tree).unwrap();
+        let repo = git2::Repository::init(&main).unwrap();
+        std::fs::write(main.join("file.txt"), "a").unwrap();
+        commit(&repo);
+        repo.worktree("wt", &tree.join("wt"), None).unwrap();
+        let git_dir = main.join(".git/worktrees/wt");
+        let (picker, watches) = per_directory_picker(&tree);
+        let before = watched_after(&picker, &watches, tree.join("wt/.git"));
+        assert!(before.contains(&git_dir), "{before:?}");
+        let gone = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(git_dir.clone());
+        picker.feed(None, vec![DebouncedEvent::new(gone, Instant::now())]);
+        let after = watched_after(&picker, &watches, tree.join("wt/file.txt"));
+        assert_eq!(after, before);
+        assert_eq!(picker.registered_git_dirs().len(), 1);
+    }
+
+    // What was watched for a worktree of a repository outside the tree goes with it, but for what
+    // another worktree needs too.
+    #[test]
+    fn a_removed_worktree_leaves_no_watch_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        let (tree, main) = (root.join("tree"), root.join("main"));
+        std::fs::create_dir(&tree).unwrap();
+        let repo = git2::Repository::init(&main).unwrap();
+        std::fs::write(main.join("file.txt"), "a").unwrap();
+        commit(&repo);
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let add = |name: &str| {
+            let branch = repo.branch(&format!("{name}/task"), &head, false).unwrap();
+            let mut options = git2::WorktreeAddOptions::new();
+            options.reference(Some(branch.get()));
+            (repo.worktree(name, &tree.join(name), Some(&options))).unwrap();
+        };
+        add("kept");
+        let (picker, watches) = per_directory_picker(&tree);
+        let outside = |watched: Vec<PathBuf>| -> Vec<PathBuf> {
+            (watched.into_iter())
+                .filter(|path| !path.starts_with(&tree))
+                .collect()
+        };
+        let before = outside(watched_after(&picker, &watches, tree.join("kept/.git")));
+        let git_dir = main.join(".git");
+        assert!(
+            before.contains(&git_dir.join("refs/heads/kept")),
+            "{before:?}"
+        );
+        for n in 0..3 {
+            let name = format!("wt{n}");
+            add(&name);
+            let watched = outside(watched_after(&picker, &watches, tree.join(&name)));
+            assert_eq!(watched.len(), before.len() + 2, "{name}: {watched:?}");
+            std::fs::remove_dir_all(tree.join(&name)).unwrap();
+            std::fs::remove_dir_all(git_dir.join("worktrees").join(&name)).unwrap();
+            let gone = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(tree.join(&name));
+            picker.feed(None, vec![DebouncedEvent::new(gone, Instant::now())]);
+            let watched = outside(watched_after(&picker, &watches, tree.join("kept/.git")));
+            assert_eq!(watched, before, "{name} went");
+        }
+    }
+
+    // The system refuses a watch now and then, as at its limit: it is asked for again, and until it
+    // grants one the directory above stays watched.
+    #[test]
+    fn a_refused_watch_of_a_branch_s_directory_is_tried_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        let repo = git2::Repository::init(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "a").unwrap();
+        commit(&repo);
+        let git_dir = base.join(".git");
+        let (picker, watches) = per_directory_picker(&base);
+        let (heads, dir) = (git_dir.join("refs/heads"), git_dir.join("refs/heads/topic"));
+        std::fs::create_dir(&dir).unwrap();
+        REFUSED.lock().push(dir.clone());
+        let head = head_names(&git_dir, "topic/new");
+        let watched = watched_after(&picker, &watches, head);
+        assert!(
+            watched.contains(&heads) && !watched.contains(&dir),
+            "{watched:?}"
+        );
+        REFUSED.lock().retain(|path| *path != dir);
+        let watched = watched_after(&picker, &watches, dir.clone());
+        assert!(
+            watched.contains(&dir) && !watched.contains(&heads),
+            "{watched:?}"
+        );
+    }
+
+    // The system tells that it lost events for the whole tree, by its root, by a directory above or,
+    // for an overflowed queue, by no path: a commit among them is seen as well.
+    #[test]
+    fn a_loss_told_for_the_whole_tree_has_the_git_status_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::path_utils::canonicalize(tmp.path()).unwrap();
+        for dir in [&base, &base.join("nested")] {
+            let repo = git2::Repository::init(dir).unwrap();
+            std::fs::write(dir.join("a.txt"), "a").unwrap();
+            commit(&repo);
+        }
+        let (shared_picker, _) = polled_picker(&base);
+        let git_status = (shared_picker.read().unwrap().as_ref())
+            .map(|picker| Arc::clone(&picker.scm_status_worker))
+            .unwrap();
+        let (sender, heard) = mpsc::channel::<PathBuf>();
+        let _state = shared_picker
+            .subscribe_repository_state(move |root| sender.send(root.to_path_buf()).unwrap());
+        for path in [Some(base.clone()), Some(PathBuf::from("/")), None] {
+            std::thread::sleep(Duration::from_millis(200));
+            drain(&heard);
+            let read = git_status.full_rescans_requested();
+            let mut lost = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+            lost.paths.extend(path.clone());
+            shared_picker.feed(None, vec![DebouncedEvent::new(lost, Instant::now())]);
+            shared_picker.watch_registry().wait_for_dispatch();
+            assert!(git_status.full_rescans_requested() > read, "{path:?}");
             assert_eq!(
-                tasks.len(),
-                times,
-                "{work_tree:?} twice in a task: {told:?}"
+                drain(&heard),
+                [base.clone(), base.join("nested")],
+                "{path:?}"
             );
         }
     }
@@ -2649,16 +3288,6 @@ mod tests {
         }
     }
 
-    // Not a test of its own: the stream of `Control`, which a test runs in a child process.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn fsevents_control() {
-        let root = std::env::var_os(CONTROL_ROOT);
-        if let (Some(root), Some(seen)) = (root, std::env::var_os(CONTROL_SEEN)) {
-            run_control(Path::new(&root), Path::new(&seen));
-        }
-    }
-
     // A linked worktree of a repository outside the tree is added inside it: repository and ref
     // listeners hear of it, each work tree once in a task of the watcher's thread.
     #[cfg(target_os = "macos")]
@@ -2690,46 +3319,37 @@ mod tests {
                 .collect()
         };
 
-        let control = until_delivering(&tree);
         let outside = git2::Repository::open(&outside).unwrap();
-        // A worktree FSEvents lost for every client leaves the result open: a fresh one is added.
-        retried_while_lost(|attempt| {
-            let name = match attempt {
-                1 => "wt".to_string(),
-                _ => format!("wt-{attempt}"),
-            };
-            let worktree = tree.join(&name);
-            outside.worktree(&name, &worktree, None).unwrap();
-            // Any path in the worktree, written after its `.git`, has the watcher follow it through
-            // a restart: FSEvents may report the files without the `.git` itself.
-            let inside = |path: &Path| path.starts_with(&worktree) && path != worktree;
-            let delivery = delivered(&tree, &format!("the worktree {name}"), inside, &control);
-            if let Ok(at) = delivery {
-                // One update of the outside stream watches its git dir, logs, info and refs.
-                let heard = within_product_time(&tree, at, Duration::from_secs(10), 1, || {
-                    (told(&REPOSITORIES_TOLD).iter()).any(|(_, known)| *known == worktree)
-                });
-                let starts = stream_starts_since(&tree, at);
-                assert!(
-                    starts <= 1,
-                    "the product restarted the streams {starts} times to follow {name}, not once"
-                );
-                assert!(
-                    heard,
-                    "{name} not told within 10 s of the delivery: {:?}",
-                    told(&REPOSITORIES_TOLD)
-                );
-            }
-            std::thread::sleep(Duration::from_millis(500));
-            idle();
-            for told in [told(&REPOSITORIES_TOLD), told(&REFS_TOLD)] {
-                let mut once = told.clone();
-                once.sort();
-                once.dedup();
-                assert_eq!(once.len(), told.len(), "twice in a task: {told:?}");
-            }
-            delivery
-        });
+        let worktree = |n: usize| tree.join(format!("wt-{n}"));
+        let (starts, mut added) = (stream_starts(&tree), 0);
+        crate::watch::fsevents::Witness::of(&root).until_heard(
+            || format!("a worktree added, in {:?}", told(&REPOSITORIES_TOLD)),
+            |n| {
+                let name = format!("wt-{n}");
+                outside.worktree(&name, &worktree(n), None).unwrap();
+                added = n + 1;
+                worktree(n)
+            },
+            || {
+                let told = told(&REPOSITORIES_TOLD);
+                (0..crate::watch::fsevents::ATTEMPTS)
+                    .any(|n| told.iter().any(|(_, known)| *known == worktree(n)))
+            },
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        idle();
+        // One update of the outside stream watches all of a repository.
+        let starts = stream_starts(&tree) - starts;
+        assert!(
+            starts <= added,
+            "{starts} stream starts for {added} worktrees"
+        );
+        for told in [told(&REPOSITORIES_TOLD), told(&REFS_TOLD)] {
+            let mut once = told.clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), told.len(), "twice in a task: {told:?}");
+        }
     }
 
     // A repository with its git dir outside appears in a ready index: its watches change on the
@@ -2819,21 +3439,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let config = Config::default().with_poll_interval(Duration::from_secs(60));
         let debouncer = new_debouncer_opt::<_, Tapped<notify::PollWatcher>, _>(
-            Duration::from_secs(60),
-            None,
+            notify_debouncer_full::Config::default().with_notify_config(config),
             |_: DebounceEventResult| {},
             NoCache::new(),
-            config,
         )
         .unwrap();
         let mut debouncer = Debouncer::Poll(debouncer);
         let missing = tmp.path().join("missing");
-        let restarted = debouncer.update(vec![
+        debouncer.update(vec![
             PathOp::watch_recursive(&missing),
             PathOp::watch_non_recursive(tmp.path()),
             PathOp::unwatch(&missing),
         ]);
-        assert!(!restarted, "polling restarts nothing");
         let watched = debouncer.watched_paths().unwrap();
         assert_eq!(
             watched,
@@ -2843,29 +3460,38 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn fsevents_restarts_its_stream_for_each_update_but_not_for_a_path_it_watches() {
+    fn fsevents_starts_one_stream_for_an_update_and_none_for_paths_it_watches() {
         let tmp = tempfile::tempdir().unwrap();
         let debouncer = new_debouncer_opt::<_, Tapped<notify::RecommendedWatcher>, _>(
-            Duration::from_secs(60),
-            None,
+            notify_debouncer_full::Config::default(),
             |_: DebounceEventResult| {},
             NoCache::new(),
-            Config::default(),
         )
         .unwrap();
         let mut debouncer = Debouncer::Native(debouncer);
         let dir = tmp.path().to_path_buf();
         let sub = dir.join("sub");
-        std::fs::create_dir(&sub).unwrap();
+        let deep = sub.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
         let both = || {
             vec![
                 PathOp::watch_non_recursive(&dir),
                 PathOp::watch_recursive(&sub),
             ]
         };
-        assert!(debouncer.update(both()), "one restart for both paths");
-        assert!(!debouncer.update(both()), "nothing new to watch");
-        assert!(debouncer.update(vec![PathOp::unwatch(&sub)]));
+        assert!(debouncer.starts_stream(&both()));
+        debouncer.update(both());
+        assert!(!debouncer.starts_stream(&both()), "nothing new to watch");
+        debouncer.update(both());
+        assert_eq!(debouncer.watched_paths().unwrap().len(), 2);
+        // Covered by the recursive watch, whose stream tells it already.
+        let below = vec![PathOp::watch_non_recursive(&deep)];
+        assert!(!debouncer.starts_stream(&below));
+        debouncer.update(below);
+        assert_eq!(debouncer.watched_paths().unwrap().len(), 3);
+        debouncer.update(vec![PathOp::unwatch(&sub), PathOp::unwatch(&deep)]);
+        let watched = debouncer.watched_paths().unwrap();
+        assert_eq!(watched, [(dir.clone(), RecursiveMode::NonRecursive)]);
     }
 
     fn subscribed_picker(base: &Path) -> (SharedFilePicker, mpsc::Receiver<Vec<WatchEvent>>) {
@@ -3010,42 +3636,6 @@ mod tests {
             None,
             events,
         );
-    }
-
-    // How often repository listeners hear of an index's own repository from one batch that
-    // reports its git dir's `logs` as new, with `created` below the git dir.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn first_log_announcements(created: &[&str]) -> usize {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = crate::path_utils::canonicalize(tmp.path()).unwrap();
-        let repo = git2::Repository::init(&base).unwrap();
-        std::fs::write(base.join("a.txt"), "a").unwrap();
-        commit(&repo);
-        let remote_log = base.join(".git/logs/refs/remotes/origin/main");
-        std::fs::create_dir_all(remote_log.parent().unwrap()).unwrap();
-        std::fs::write(&remote_log, "").unwrap();
-        let (shared_picker, workdir) = polled_picker(&base);
-        let watches = (shared_picker.read().unwrap().as_ref())
-            .and_then(|picker| picker.background_watcher.as_ref().map(|w| w.watches()))
-            .unwrap();
-        let (sender, heard) = mpsc::channel::<PathBuf>();
-        let _state = shared_picker
-            .subscribe_repository_state(move |root| sender.send(root.to_path_buf()).unwrap());
-        let now = Instant::now();
-        let events = (created.iter())
-            .map(|path| {
-                let event = Event::new(EventKind::Create(CreateKind::Any));
-                DebouncedEvent::new(event.add_path(base.join(".git").join(path)), now)
-            })
-            .collect();
-        let options = WatcherOptions::default();
-        crate::watch::apply_events(&shared_picker, &options, workdir.as_deref(), None, events);
-        let idle = within(Instant::now(), Duration::from_secs(30), || !watches.busy());
-        assert!(idle, "the watcher's thread is still busy");
-        shared_picker.watch_registry().wait_for_dispatch();
-        let heard = drain(&heard);
-        assert!(heard.iter().all(|root| *root == base), "{heard:?}");
-        heard.len()
     }
 
     // Whether `done` holds within `limit` of `from`.

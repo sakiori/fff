@@ -10,10 +10,12 @@ pub(crate) use ref_watches::common_dir_of;
 
 mod changed_paths;
 mod git_changes;
-pub(crate) use git_changes::is_git_file;
+pub(crate) use git_changes::{GitStateChange, is_git_file};
 mod intake;
 #[cfg(test)]
 pub(crate) use intake::recrawls_logged;
+#[cfg(target_os = "macos")]
+mod other_names;
 mod reconcile;
 #[cfg(test)]
 pub(crate) use reconcile::apply_events;
@@ -41,3 +43,8 @@ pub use watch::*;
 // The harness reads rescan counters, which release builds compile out.
 #[cfg(all(test, rescan_stats))]
 mod rescan_tests;
+
+#[cfg(test)]
+#[path = "../../tests/support/fsevents.rs"]
+#[allow(dead_code)]
+pub(crate) mod fsevents;

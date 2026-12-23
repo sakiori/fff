@@ -15,6 +15,13 @@ pub(crate) fn rescan_interval(live_files: usize, has_git_repo: bool) -> Duration
     }
 }
 
+// How long after the `times`th refusal in a row the system is asked again to watch: a second, then
+// four times as long each time up to an hour, as a refusal can cost the process a file descriptor.
+pub(crate) fn pause_after_refusals(times: u32) -> Duration {
+    const LONGEST: Duration = Duration::from_secs(60 * 60);
+    Duration::from_secs(4_u64.saturating_pow(times.saturating_sub(1))).min(LONGEST)
+}
+
 // The one full rescan queued behind the running scan, kept by the index's loop; requests join it.
 // It waits an interval after the last one, unless explicit or a recovery first in its interval.
 #[derive(Default)]
@@ -68,6 +75,11 @@ impl RescanSchedule {
         repairs: bool,
     ) -> (bool, Instant) {
         let due = (self.recovered).map_or(now, |started| (started + interval).max(now));
+        self.recover_at(due, repairs)
+    }
+
+    // As `recover`, due at a time of the caller's.
+    pub(crate) fn recover_at(&mut self, due: Instant, repairs: bool) -> (bool, Instant) {
         let joined = self.pending.is_some();
         let pending = self.pending.get_or_insert_default();
         let due = pending.recovery.map_or(due, |known| known.min(due));
@@ -147,6 +159,11 @@ impl Pending {
         self.recovery.is_some()
     }
 
+    // Nothing but a new watcher is wanted of it: what the index holds is whole.
+    pub(crate) fn only_replaces(&self) -> bool {
+        self.recovers() && !self.repairs && !self.immediate && !self.waits
+    }
+
     pub(crate) fn repairs(&self) -> bool {
         self.recovery.is_some() && self.repairs
     }
@@ -172,6 +189,12 @@ mod tests {
         let mut set = RescanReasons::default();
         reasons.iter().for_each(|reason| set.insert(*reason));
         set
+    }
+
+    #[test]
+    fn the_pause_after_refusals_grows_from_a_second_to_an_hour() {
+        let pauses = [1, 2, 3, 4, 7, 99].map(|times| pause_after_refusals(times).as_secs());
+        assert_eq!(pauses, [1, 4, 16, 64, 3600, 3600]);
     }
 
     #[test]

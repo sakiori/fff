@@ -30,6 +30,8 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The fork's copy of notify, which the root Cargo.toml pins.
+allow-git = ["https://gitlab.com/sakiori-oss/notify.git"]
 
 [licenses]
 allow = [

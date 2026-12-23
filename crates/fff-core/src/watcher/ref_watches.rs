@@ -51,7 +51,7 @@ pub(super) struct OwnRepository {
 pub(crate) struct RefWatches {
     base_path: PathBuf,
     recursive: bool,
-    // Watches stay once added, as removing one restarts the backend's stream.
+    // Watches stay once added, as each change of paths starts the backend's stream again.
     keep: bool,
     own: Option<OwnRepository>,
     // A leaf lock: nothing else is locked while it is held, the picker's lock included.
@@ -64,6 +64,8 @@ struct RefState {
     // Every path these watches added, also one whose watch failed, as a recursive watch can
     // fail halfway: all go with the last listener.
     watched: Arc<[(PathBuf, RecursiveMode)]>,
+    // Those, and the ones a watch of git state covers.
+    delivered: Arc<[(PathBuf, RecursiveMode)]>,
     // Ref stores a listener follows that did not exist yet.
     missing: Vec<PathBuf>,
     // The ref storage of each common dir, read once until its config may have changed.
@@ -72,13 +74,13 @@ struct RefState {
     renewed: Vec<PathBuf>,
 }
 
-// The watch changes bringing the ref watches in line with the listeners, and the work trees
-// whose ref store appeared since: their refs changed before it was watched.
+// The watch changes bringing the ref watches in line with the listeners, the work trees whose ref
+// store appeared since: their refs changed before it was watched, and those no listener followed
+// before.
 pub(crate) struct RefPlan {
     pub(crate) ops: Vec<PathOp>,
     pub(crate) appeared: Vec<PathBuf>,
-    // The paths the ref watches consider, watched or not there yet.
-    pub(crate) candidates: usize,
+    pub(crate) followed: Vec<PathBuf>,
 }
 
 impl RefWatches {
@@ -102,8 +104,12 @@ impl RefWatches {
     }
 
     // The own repository's ref watches, set up with the stream where watches stay, so no
-    // listener restarts it.
-    pub(crate) fn own_targets(&self, picker: &SharedFilePicker) -> Vec<PathOp> {
+    // listener restarts it; none for what a watch of git state covers, as `held` tells.
+    pub(crate) fn own_targets(
+        &self,
+        picker: &SharedFilePicker,
+        held: impl Fn(&Path) -> bool,
+    ) -> Vec<PathOp> {
         let Some(own) = self.own.as_ref().filter(|_| self.keep && FOLLOWS_REFS) else {
             return Vec::new();
         };
@@ -118,11 +124,20 @@ impl RefWatches {
             .filter(|(path, _, _)| !self.covered_otherwise(path, &registered) && path.is_dir())
             .map(|(path, mode, _)| (path, mode))
             .collect();
-        let ops = (targets.iter())
+        let mut watched = targets.clone();
+        watched.retain(|(path, _)| !held(path));
+        let ops = (watched.iter())
             .map(|(path, mode)| PathOp::Watch(path.clone(), notify::WatchPathConfig::new(*mode)))
             .collect();
-        self.state.lock().watched = targets.into();
+        let mut state = self.state.lock();
+        state.watched = watched.into();
+        state.delivered = targets.into();
         ops
+    }
+
+    // Whether `path` itself is watched for a listener.
+    pub(crate) fn watches(&self, path: &Path) -> bool {
+        (self.state.lock().watched.iter()).any(|(known, _)| known == path)
     }
 
     // The work trees whose refs a listener follows.
@@ -132,35 +147,28 @@ impl RefWatches {
             .collect()
     }
 
-    pub(crate) fn own_git_dir(&self) -> Option<PathBuf> {
-        self.own.as_ref().map(|own| own.git_dir.clone())
-    }
-
-    // Whether the own git dir, whose index and HEAD decide the git status, lies outside the tree.
-    pub(crate) fn own_git_dir_outside(&self) -> bool {
-        (self.own.as_ref()).is_some_and(|own| !own.git_dir.starts_with(&self.base_path))
-    }
-
     #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn watched(&self) -> Vec<PathBuf> {
-        (self.state.lock().watched.iter())
+    pub(crate) fn delivered(&self) -> Vec<PathBuf> {
+        (self.state.lock().delivered.iter())
             .map(|(path, _)| path.clone())
             .collect()
     }
 
-    // The own work tree, where its git state lies outside the tree.
-    pub(crate) fn own_work_tree_outside(&self) -> Option<PathBuf> {
-        (self.own.as_ref())
-            .filter(|own| {
-                !own.git_dir.starts_with(&self.base_path)
-                    || !own.common_dir.starts_with(&self.base_path)
-            })
-            .map(|own| own.work_tree.clone())
+    #[cfg(test)]
+    pub(crate) fn plan(&self, picker: &SharedFilePicker, renew: Option<&Path>) -> RefPlan {
+        let renew = renew.map(Path::to_path_buf).into_iter().collect();
+        self.plan_beside(picker, &renew, |_| false)
     }
 
-    // `renew` is a repository created again, whose watches went with the old one. The picker is
-    // read before the state is locked, as by a plan begun a moment earlier.
-    pub(crate) fn plan(&self, picker: &SharedFilePicker, renew: Option<&Path>) -> RefPlan {
+    // `renew` are repositories created again, whose watches went with the old ones, and `held` tells
+    // what a watch of git state covers. The picker is read before the state is locked, as by a plan
+    // begun a moment earlier.
+    pub(crate) fn plan_beside(
+        &self,
+        picker: &SharedFilePicker,
+        renew: &ahash::AHashSet<PathBuf>,
+        held: impl Fn(&Path) -> bool,
+    ) -> RefPlan {
         let scopes = match FOLLOWS_REFS {
             true => picker.ref_scopes(),
             false => Vec::new(),
@@ -185,6 +193,7 @@ impl RefWatches {
         let mut appeared = Vec::new();
         let mut watched = Vec::new();
         let mut missing = Vec::new();
+        let mut covered = Vec::new();
         for (path, mode, work_trees) in ref_targets(&followed, self.keep) {
             if self.covered_otherwise(&path, &registered) {
                 continue;
@@ -193,9 +202,16 @@ impl RefWatches {
                 missing.push(path);
                 continue;
             }
+            if held(&path) {
+                if state.missing.contains(&path) {
+                    appeared.extend(work_trees);
+                }
+                covered.push((path, mode));
+                continue;
+            }
             let known = state.watched.iter().any(|(known, _)| *known == path);
             let anew = !known || renewed.iter().any(|dir| path.starts_with(dir));
-            if anew || renew.is_some_and(|dir| path.starts_with(dir)) {
+            if anew || path.ancestors().any(|dir| renew.contains(dir)) {
                 ops.push(PathOp::Watch(
                     path.clone(),
                     notify::WatchPathConfig::new(mode),
@@ -213,7 +229,7 @@ impl RefWatches {
             if watched.iter().any(|(kept, _)| kept == path) {
                 continue;
             }
-            if self.keep {
+            if self.keep && !held(path) {
                 watched.push((path.clone(), *mode));
             } else if !self.covered_otherwise(path, &registered) {
                 ops.push(PathOp::unwatch(path.clone()));
@@ -221,14 +237,21 @@ impl RefWatches {
         }
         appeared.sort_unstable();
         appeared.dedup();
+        covered.extend(watched.iter().cloned());
+        let newly_followed = (followed.iter().map(|known| &known.work_tree))
+            .filter(|work_tree| {
+                !(state.followed.iter()).any(|known| known.work_tree == **work_tree)
+            })
+            .cloned()
+            .collect();
         state.followed = followed.into();
+        state.delivered = covered.into();
         state.watched = watched.into();
         state.missing = missing;
-        let candidates = state.watched.len() + state.missing.len();
         RefPlan {
             ops,
             appeared,
-            candidates,
+            followed: newly_followed,
         }
     }
 
@@ -248,13 +271,13 @@ impl RefWatches {
     // What a batch's ref changes are told by; none while nothing is followed or watched.
     pub(crate) fn signals(&self) -> Option<RefSignals> {
         let state = self.state.lock();
-        (!state.followed.is_empty() || !state.watched.is_empty()).then(|| RefSignals {
+        (!state.followed.is_empty() || !state.delivered.is_empty()).then(|| RefSignals {
             unusual: state.followed.iter().any(|followed| {
                 !crate::watch::is_git_file(&followed.common_dir)
                     && followed.common_dir.starts_with(&self.base_path)
             }),
             followed: Arc::clone(&state.followed),
-            watched: Arc::clone(&state.watched),
+            watched: Arc::clone(&state.delivered),
             own_work_tree: self.own.as_ref().map(|own| own.work_tree.clone()),
         })
     }
@@ -960,13 +983,12 @@ pub(crate) mod tests {
         let picker = indexed(&root);
         let _listener = picker.subscribe_ref_changes(&main, |_| {});
         let following = RefWatches::new(&main, false, None, true, true);
-        assert!(following.own_git_dir().is_some());
-        assert!(!following.own_targets(&picker).is_empty());
+        assert!(following.own.is_some());
+        assert!(!following.own_targets(&picker, |_| false).is_empty());
 
         let without_git = RefWatches::new(&main, false, None, true, false);
-        assert!(without_git.own_git_dir().is_none());
-        assert!(without_git.own_work_tree_outside().is_none());
-        assert!(without_git.own_targets(&picker).is_empty());
+        assert!(without_git.own.is_none());
+        assert!(without_git.own_targets(&picker, |_| false).is_empty());
         let plan = without_git.plan(&picker, None);
         assert!(ops(&plan).is_empty() && plan.appeared.is_empty());
     }
@@ -1026,7 +1048,7 @@ pub(crate) mod tests {
                 .find(|op| op.as_path() == path)
                 .map(|op| match op {
                     PathOp::Watch(_, config) => config.recursive_mode() == RecursiveMode::Recursive,
-                    PathOp::Unwatch(_) => false,
+                    _ => false,
                 })
         };
         assert_eq!(recursive(&worktrees), Some(true));

@@ -126,30 +126,20 @@ impl Context {
             &mut filter,
         );
         let rule_dirs = self.rule_dirs(shared, &pending, &git, &mut filter);
-        let checks = self.checks(shared, &pending, &mut filter);
+        let (checks, walks) = self.plan(shared, &pending, &rule_dirs, &mut filter);
+        #[cfg(target_os = "macos")]
+        let (pending, checks, walks) = {
+            let (mut pending, mut checks, mut walks) = (pending, checks, walks);
+            // Each file planned to leave may only have another name by now: that is planned too.
+            while self.follow_renames(shared, &mut pending, &checks, &walks) {
+                (checks, walks) = self.plan(shared, &pending, &rule_dirs, &mut filter);
+            }
+            (pending, checks, walks)
+        };
         let notified: AHashSet<&Path> = (pending.entries.iter())
             .map(|(path, _)| path.as_path())
+            .filter(|path| !pending.moved.contains(*path))
             .chain(pending.named.iter().map(PathBuf::as_path))
-            .collect();
-
-        // Directories walked again, none below another; any of them whose ignore rules may have
-        // changed has them replaced even where no ignore file is known.
-        let mut roots: Vec<PathBuf> = (checks.iter())
-            .filter_map(|check| match check {
-                Check::Dir(path, true) => Some(path.clone()),
-                _ => None,
-            })
-            .chain(rule_dirs.iter().cloned())
-            .collect();
-        roots.sort_unstable();
-        roots.dedup_by(|nested, outer| nested.starts_with(&*outer));
-        let walks = self.walk(roots);
-        let walked = |path: &Path| walk_of(&walks, path).is_some();
-        let checks: Vec<Check> = (checks.into_iter())
-            .filter(|check| match check {
-                Check::File(path) | Check::Gone(path) => !walked(path),
-                Check::Dir(..) => false,
-            })
             .collect();
 
         if walks.is_empty() && checks.is_empty() && !git.full_status {
@@ -177,7 +167,7 @@ impl Context {
             };
             let picker = guard.as_ref()?;
             let mut records = plan_walks(picker, base_path, &walks, &notified);
-            records.extend(plan_checks(picker, &checks));
+            records.extend(plan_checks(picker, &checks, &notified));
             let new = records.iter().filter(|record| !record.slot.held).count();
             let overflowed = new > picker.new_file_capacity();
             (records, overflowed)
@@ -185,6 +175,17 @@ impl Context {
         let records: Vec<Record> = (records.into_iter())
             .filter(|record| record.slot.held || !overflowed)
             .collect();
+        #[cfg(target_os = "macos")]
+        let (checks, pending) = {
+            let (mut checks, mut pending) = (checks, pending);
+            // Another file at its path than the index holds, if it holds one.
+            let new = (records.iter()).filter(|record| record.is_another_file());
+            let new = new.map(|record| record.path.clone());
+            let renames = super::other_names::came_from(shared, base_path, new);
+            checks.extend((renames.iter()).map(|(from, _)| Check::Gone(from.clone())));
+            pending.renames.extend(renames);
+            (checks, pending)
+        };
         let mut prepared = Vec::with_capacity(records.len());
         for record in records {
             // Removing or replacing the index never waits for the files it would have read.
@@ -247,6 +248,78 @@ impl Context {
         }
         self.after(shared, frecency, delta, renames, git, &pending);
         rescan
+    }
+
+    // What each path named is now, and a walk of each directory among them to be read again.
+    fn plan(
+        &self,
+        shared: &SharedFilePicker,
+        pending: &Pending,
+        rule_dirs: &[PathBuf],
+        filter: &mut IgnoreFilter,
+    ) -> (Vec<Check>, Vec<DirWalk>) {
+        let checks = self.checks(shared, pending, filter);
+        // Directories walked again, none below another; any of them whose ignore rules may have
+        // changed has them replaced even where no ignore file is known.
+        let mut roots: Vec<PathBuf> = (checks.iter())
+            .filter_map(|check| match check {
+                Check::Dir(path, true) => Some(path.clone()),
+                _ => None,
+            })
+            .chain(rule_dirs.iter().cloned())
+            .collect();
+        roots.sort_unstable();
+        roots.dedup_by(|nested, outer| nested.starts_with(&*outer));
+        let walks = self.walk(roots);
+        let checks = (checks.into_iter())
+            .filter(|check| match check {
+                Check::File(path) | Check::Gone(path) => walk_of(&walks, path).is_none(),
+                Check::Dir(..) => false,
+            })
+            .collect();
+        (checks, walks)
+    }
+
+    // Adds the names, not in the plan yet, of files the plan has leave; whether there was one. A
+    // name is added once, so the plans end.
+    #[cfg(target_os = "macos")]
+    fn follow_renames(
+        &self,
+        shared: &SharedFilePicker,
+        pending: &mut Pending,
+        checks: &[Check],
+        walks: &[DirWalk],
+    ) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut gone = Vec::new();
+        let mut files = AHashSet::new();
+        for check in checks {
+            match check {
+                Check::Gone(path) => gone.push(path.as_path()),
+                Check::File(path) => drop(files.insert(path.as_path())),
+                Check::Dir(..) => {}
+            }
+        }
+        let recorded = |path: &Path| {
+            let rel = || path.strip_prefix(&self.base_path).ok()?.to_str();
+            files.contains(path)
+                || (walk_of(walks, path))
+                    .is_some_and(|walk| rel().is_some_and(|rel| walk.lists_file(rel)))
+        };
+        let mut names =
+            super::other_names::gone_to(shared, &self.base_path, &gone, walks, recorded);
+        names.retain(|name| pending.followed.insert(name.clone()));
+        if names.is_empty() {
+            return false;
+        }
+        pending.moved.extend(names.iter().cloned());
+        pending
+            .entries
+            .extend(names.into_iter().map(|name| (name, true)));
+        pending.entries.sort_unstable();
+        true
     }
 
     // Subtrees whose rules may have changed: those whose events were lost, an ignore file whose
@@ -465,6 +538,18 @@ struct Record {
     slot: RecordSlot,
 }
 
+#[cfg(target_os = "macos")]
+impl Record {
+    // Whether the index holds no entry of this file at its path.
+    fn is_another_file(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.before.is_none_or(|before| {
+            (self.path.symlink_metadata())
+                .is_ok_and(|now| crate::stat::inode_of(now.ino()) != before.inode)
+        })
+    }
+}
+
 // The listed files of each walk whose entry is missing, differs by its stat, or that the watcher
 // named. A smudged entry is read again silently unless its stat tells of a change.
 fn plan_walks(
@@ -499,14 +584,15 @@ fn plan_walks(
     records
 }
 
-// Every file a check names outside the walks, as the watcher named it.
-fn plan_checks(picker: &FilePicker, checks: &[Check]) -> Vec<Record> {
+// Every file a check names outside the walks, as the watcher named it; a change of one only a
+// rename named is told if its stat says so.
+fn plan_checks(picker: &FilePicker, checks: &[Check], notified: &AHashSet<&Path>) -> Vec<Record> {
     (checks.iter())
         .filter_map(|check| match check {
             Check::File(path) => Some(Record {
                 path: path.clone(),
                 before: live_stat(picker, path),
-                visible: true,
+                visible: notified.contains(path.as_path()),
                 slot: picker.record_slot(path),
             }),
             _ => None,
@@ -598,10 +684,15 @@ fn commit(picker: &mut FilePicker, prepared: Vec<(Record, PreparedFile)>, delta:
         } = record;
         match picker.commit_prepared(prepared) {
             Ok(file) => {
-                let identity = FileIdentity::of(&file.stat());
+                let stat = file.stat();
+                // Either may be smudged, and then its nanoseconds say nothing.
+                let differs = before.is_some_and(|before| {
+                    stat.visibly_differs_from(&before) && before.visibly_differs_from(&stat)
+                });
+                let identity = FileIdentity::of(&stat);
                 match before {
                     None => delta.created.push((path.clone(), identity)),
-                    Some(_) if visible => delta.modified.push(path.clone()),
+                    Some(_) if visible || differs => delta.modified.push(path.clone()),
                     Some(_) => {}
                 }
                 delta.indexed.push(path);

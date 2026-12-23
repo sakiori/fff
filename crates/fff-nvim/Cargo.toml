@@ -2,6 +2,7 @@
 name = "fff-nvim"
 version = "0.11.0"
 edition = "2024"
+publish = false
 
 [lints]
 workspace = true

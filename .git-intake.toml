@@ -2,19 +2,12 @@ integration = "main"
 publish = { remote = "origin", via = "merge-request", queue = "sakiori-merge" }
 install = "cargo fetch --locked"
 checks = [
-  # The shared CI flow's Rust checks, by the mise tasks its jobs run, then the fork's own two. Every
-  # task of rust:check but rust:test, named one by one: rust:test runs the suite with the native
-  # watchers, and some of its tests are unreliable on macOS (CUSTOM.md, Upstream updates, names
-  # them). A task the flow adds to rust:check is added here by hand; once those tests are reliable,
-  # `mise run rust:check` replaces the list. As in the pipeline, an advisory does not fail
-  # rust:advisories (CUSTOM.md, Dependency checks). The tasks need the tools of mise.toml.
-  { name = "rust-fmt", run = "mise run rust:fmt" },
-  { name = "rust-clippy", run = "mise run rust:clippy" },
-  { name = "rust-msrv", run = "mise run rust:msrv" },
-  { name = "rust-deny", run = "mise run rust:deny" },
-  { name = "rust-advisories", run = "mise run rust:advisories" },
-  { name = "rust-shear", run = "mise run rust:shear" },
-  { name = "rust-package", run = "mise run rust:package" },
+  # The shared CI flow's Rust checks, the suite with the OS file watchers among them, then the
+  # fork's own two. FSEvents loses changes on a loaded Mac (CUSTOM.md, Upstream updates), so few
+  # tests run at once, and those the profile verify of .config/nextest.toml names run again when
+  # they fail. As in the pipeline, an advisory does not fail rust:advisories (CUSTOM.md, Dependency
+  # checks). The tasks need the tools of mise.toml.
+  { name = "rust-check", run = "NEXTEST_TEST_THREADS=4 NEXTEST_PROFILE=verify mise run rust:check" },
   { name = "clippy-zlob", run = "mise run clippy-zlob" },
   { name = "fff-service", run = "mise run fff-service" },
   # The job packages-check; it needs Node.js.

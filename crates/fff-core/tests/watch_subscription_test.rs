@@ -10,7 +10,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "support/fsevents.rs"]
+#[allow(dead_code)]
+mod fsevents;
+
 fn make_watched_picker(base: &Path) -> (SharedFilePicker, SharedFrecency) {
+    fsevents::watch_beside(base);
     let shared_picker = SharedFilePicker::default();
     let shared_frecency = SharedFrecency::noop();
 
@@ -43,14 +48,18 @@ fn make_watched_picker(base: &Path) -> (SharedFilePicker, SharedFrecency) {
 }
 
 fn wait_for<F: Fn() -> bool>(cond: F, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + fsevents::limit(timeout);
     while Instant::now() < deadline {
         if cond() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    cond()
+    let held = cond();
+    if !held {
+        fsevents::told_beside();
+    }
+    held
 }
 
 fn seed(base: &Path) {
@@ -148,6 +157,7 @@ fn watch_events_reflect_applied_file_transitions() {
     fs::write(&removed_path, "remove me").unwrap();
     fs::write(&replaced_path, "before").unwrap();
 
+    let witness = fsevents::Witness::of(&base);
     let (picker, _frecency) = make_watched_picker(&base);
     let removed = watch_collect(
         &picker,
@@ -174,42 +184,48 @@ fn watch_events_reflect_applied_file_transitions() {
 
     // The watcher may split one change across batches; each event must still be
     // a transition of the index, and the events must end in the on-disk state.
-    fs::remove_file(&removed_path).unwrap();
-    assert!(
-        wait_for(
-            || !presence_after(true, &removed.lock()),
-            Duration::from_secs(10)
-        ),
-        "remove event was not delivered"
+    witness.until_heard(
+        || "remove event was not delivered".to_owned(),
+        |attempt| {
+            if attempt > 0 {
+                fs::write(&removed_path, "remove me").unwrap();
+            }
+            fs::remove_file(&removed_path).unwrap();
+            removed_path.clone()
+        },
+        || !presence_after(true, &removed.lock()),
     );
 
-    fs::write(&created_path, "created").unwrap();
-    assert!(
-        wait_for(
-            || presence_after(false, &created.lock()),
-            Duration::from_secs(10)
-        ),
-        "create event was not delivered"
+    witness.until_heard(
+        || "create event was not delivered".to_owned(),
+        |_| {
+            fs::write(&created_path, "created").unwrap();
+            created_path.clone()
+        },
+        || presence_after(false, &created.lock()),
     );
 
-    fs::remove_file(&replaced_path).unwrap();
-    fs::write(&replaced_path, "after").unwrap();
-    assert!(
-        wait_for(
-            || {
-                let replaced = replaced.lock();
-                !replaced.is_empty() && presence_after(true, &replaced)
-            },
-            Duration::from_secs(10)
-        ),
-        "replacement event was not delivered"
+    witness.until_heard(
+        || "replacement event was not delivered".to_owned(),
+        |_| {
+            fs::remove_file(&replaced_path).unwrap();
+            fs::write(&replaced_path, "after").unwrap();
+            replaced_path.clone()
+        },
+        || {
+            let replaced = replaced.lock();
+            !replaced.is_empty() && presence_after(true, &replaced)
+        },
     );
 
     // Events are delivered in order, so the barrier's event follows every earlier one.
-    fs::write(&barrier_path, "barrier").unwrap();
-    assert!(
-        wait_for(|| !barrier.lock().is_empty(), Duration::from_secs(10)),
-        "barrier event was not delivered"
+    witness.until_heard(
+        || "barrier event was not delivered".to_owned(),
+        |_| {
+            fs::write(&barrier_path, "barrier").unwrap();
+            barrier_path.clone()
+        },
+        || !barrier.lock().is_empty(),
     );
 
     for (path, events, initial, present) in [
@@ -395,59 +411,44 @@ fn a_file_moved_into_a_new_directory_is_one_rename_or_a_creation_and_a_removal()
 
 #[test]
 fn renaming_out_of_a_watched_subtree_still_notifies() {
-    let tmp = TempDir::new().unwrap();
-    let base = fff_search::path_utils::canonicalize(tmp.path()).unwrap();
-    seed(&base);
-    fs::create_dir_all(base.join("vendor")).unwrap();
-    let inside = base.join("src/leaving.rs");
-    fs::write(&inside, "pub fn leaving() {}\n").unwrap();
-
-    let (picker, _frecency) = make_watched_picker(&base);
-    // Only `src/` is watched; the destination is outside it.
-    let events = watch_collect(&picker, "src", WatchOptions::default());
-
-    let outside = base.join("vendor/leaving.rs");
-    fs::rename(&inside, &outside).unwrap();
-
-    assert!(
-        wait_for(
-            || events
-                .lock()
-                .iter()
-                .any(|e| e.kind == WatchEventKind::Renamed
-                    && e.from.as_deref() == Some(inside.as_path())),
-            Duration::from_secs(10)
-        ),
-        "a subscriber on src/ must hear that a file moved out of it, got: {:?}",
-        events.lock()
-    );
+    renaming_notifies_a_subscriber_on_src("src", "vendor");
 }
 
 #[test]
 fn renaming_into_a_watched_subtree_still_notifies() {
+    renaming_notifies_a_subscriber_on_src("vendor", "src");
+}
+
+// Only `src/` is watched, and one side of the rename is outside it.
+fn renaming_notifies_a_subscriber_on_src(from: &str, to: &str) {
     let tmp = TempDir::new().unwrap();
     let base = fff_search::path_utils::canonicalize(tmp.path()).unwrap();
     seed(&base);
     fs::create_dir_all(base.join("vendor")).unwrap();
-    let outside = base.join("vendor/arriving.rs");
-    fs::write(&outside, "pub fn arriving() {}\n").unwrap();
-
+    let (from, to) = (base.join(from), base.join(to));
+    let name = |n: usize| format!("moved_{n}.rs");
+    for n in 0..fsevents::ATTEMPTS {
+        fs::write(from.join(name(n)), format!("pub fn moved_{n}() {{}}\n")).unwrap();
+    }
+    let witness = fsevents::Witness::of(&base);
     let (picker, _frecency) = make_watched_picker(&base);
     let events = watch_collect(&picker, "src", WatchOptions::default());
 
-    let inside = base.join("src/arriving.rs");
-    fs::rename(&outside, &inside).unwrap();
-
-    assert!(
-        wait_for(
-            || events
-                .lock()
-                .iter()
-                .any(|e| e.kind == WatchEventKind::Renamed && e.path == inside),
-            Duration::from_secs(10)
-        ),
-        "a subscriber on src/ must hear that a file moved into it, got: {:?}",
-        events.lock()
+    let renamed = |event: &WatchEvent| {
+        event.kind == WatchEventKind::Renamed
+            && event.path.parent() == Some(to.as_path())
+            && event.from.as_deref() == Some(&*from.join(event.path.file_name().unwrap()))
+    };
+    witness.until_heard(
+        || {
+            let got = events.lock();
+            format!("a subscriber on src/ must hear of a file moved across its edge, got {got:?}")
+        },
+        |n| {
+            fs::rename(from.join(name(n)), to.join(name(n))).unwrap();
+            to.join(name(n))
+        },
+        || events.lock().iter().any(renamed),
     );
 }
 
@@ -972,10 +973,32 @@ fn ref_listeners_hear_linked_worktrees_added_moved_and_removed() {
     hears_the_set_of_worktrees(make_ref_picker);
 }
 
+#[test]
+fn ref_listeners_hear_the_heads_alone_of_other_worktrees() {
+    hears_the_heads_alone_of_other_worktrees(make_ref_picker);
+}
+
+#[test]
+fn ref_listeners_hear_no_merge_that_another_worktree_aborts() {
+    hears_no_merge_of_another_worktree(make_ref_picker);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn ref_listeners_hear_linked_worktrees_with_the_native_watcher() {
-    hears_the_set_of_worktrees(make_watched_picker);
+    hears_the_set_of_worktrees(make_native_picker);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ref_listeners_hear_the_heads_alone_of_other_worktrees_natively() {
+    hears_the_heads_alone_of_other_worktrees(make_native_picker);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ref_listeners_hear_no_merge_that_another_worktree_aborts_natively() {
+    hears_no_merge_of_another_worktree(make_native_picker);
 }
 
 // A worktree inside an ignored directory is never the index's: removing that directory and
@@ -1013,7 +1036,7 @@ fn a_gone_worktree_below_a_gone_ignored_directory_is_never_told_when_polling() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_gone_worktree_below_a_gone_ignored_directory_is_never_told_natively() {
-    a_gone_worktree_below_a_gone_ignored_directory_is_never_told(make_watched_picker);
+    a_gone_worktree_below_a_gone_ignored_directory_is_never_told(make_native_picker);
 }
 
 fn hears_the_set_of_worktrees(make_picker: fn(&Path) -> (SharedFilePicker, SharedFrecency)) {
@@ -1026,58 +1049,144 @@ fn hears_the_set_of_worktrees(make_picker: fn(&Path) -> (SharedFilePicker, Share
     git(&main, &["add", "."]);
     git(&main, &["commit", "-q", "-m", "init"]);
     let (picker, _frecency) = make_picker(&main);
+    let refs = RefChanges::subscribe(&picker, &main, &main);
+
+    let beside = root.join("beside");
+    let admin = |file: &str| main.join(".git/worktrees").join(file);
+    // Each step with what undoes it, for one that FSEvents loses and that is made again.
+    for (step, undone_by, written) in [
+        (
+            &["add", "-q", "--detach", ".worktrees/inner"][..],
+            &["remove", ".worktrees/inner"][..],
+            "inner/HEAD",
+        ),
+        (
+            &["add", "-q", "--detach", "../beside"],
+            &["remove", "../beside"],
+            "beside/HEAD",
+        ),
+        (
+            &["lock", ".worktrees/inner"],
+            &["unlock", ".worktrees/inner"],
+            "inner/locked",
+        ),
+        (
+            &["unlock", ".worktrees/inner"],
+            &["lock", ".worktrees/inner"],
+            "inner/locked",
+        ),
+        (
+            &["move", ".worktrees/inner", ".worktrees/moved"],
+            &["move", ".worktrees/moved", ".worktrees/inner"],
+            "inner/gitdir",
+        ),
+        (
+            &["remove", ".worktrees/moved"],
+            &["add", "-q", "--detach", ".worktrees/moved"],
+            "",
+        ),
+    ] {
+        let worktree = |args: &[&str]| git(&main, &[&["worktree"], args].concat());
+        let change = |n: usize| {
+            if n > 0 {
+                worktree(undone_by);
+            }
+            // The admin dir a removal takes: added again, it has its worktree's name.
+            let gone = if n > 0 { "moved" } else { "inner" };
+            worktree(step);
+            admin(if written.is_empty() { gone } else { written })
+        };
+        refs.only_one_of(&main, change, &format!("git worktree {}", step.join(" ")));
+    }
+    refs.after_one_of(
+        &main,
+        |n| {
+            if n > 0 {
+                git(&main, &["worktree", "add", "-q", "--detach", "../beside"]);
+            }
+            fs::remove_dir_all(&beside).unwrap();
+            git(&main, &["worktree", "prune"]);
+            admin("beside")
+        },
+        "git worktree prune",
+    );
+}
+
+// A repository with a worktree beside it, on a detached HEAD.
+fn repository_with_a_worktree_beside(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let main = root.join("main");
+    seed(&main);
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-q", "-m", "init"]);
+    git(&main, &["worktree", "add", "-q", "--detach", "../beside"]);
+    (main, root.join("beside"))
+}
+
+// Work in another worktree is its own: its admin dir changes, its set does not. Only its HEAD is
+// ref state.
+fn hears_the_heads_alone_of_other_worktrees(
+    make_picker: fn(&Path) -> (SharedFilePicker, SharedFrecency),
+) {
+    let tmp = TempDir::new().unwrap();
+    let root = fff_search::path_utils::canonicalize(tmp.path()).unwrap();
+    let (main, beside) = repository_with_a_worktree_beside(&root);
+    let (picker, _frecency) = make_picker(&main);
+    let refs = RefChanges::subscribe(&picker, &main, &main);
+
+    refs.quiet(
+        || git(&beside, &["status", "--short"]),
+        "a status in another worktree",
+    );
+    refs.only_one_of(
+        &main,
+        |_| {
+            git(&beside, &["commit", "-q", "--allow-empty", "-m", "beside"]);
+            main.join(".git/worktrees/beside/HEAD")
+        },
+        "a commit on another worktree's detached HEAD",
+    );
+    git(&beside, &["switch", "-q", "-c", "side"]);
+    refs.after_one_of(
+        &main,
+        |n| {
+            fs::write(beside.join("README.md"), format!("side {n}\n")).unwrap();
+            git(&beside, &["commit", "-q", "-am", "side"]);
+            main.join(".git/refs/heads/side")
+        },
+        "a branch of another worktree",
+    );
+}
+
+// The operations in progress of another worktree are not the main checkout's, and move no HEAD.
+fn hears_no_merge_of_another_worktree(
+    make_picker: fn(&Path) -> (SharedFilePicker, SharedFrecency),
+) {
+    let tmp = TempDir::new().unwrap();
+    let root = fff_search::path_utils::canonicalize(tmp.path()).unwrap();
+    let (main, beside) = repository_with_a_worktree_beside(&root);
+    for (switch, content) in [
+        (["-c", "side"], "side\n"),
+        (["--detach", "main"], "other\n"),
+    ] {
+        git(&beside, &["switch", "-q", switch[0], switch[1]]);
+        fs::write(beside.join("README.md"), content).unwrap();
+        git(&beside, &["commit", "-q", "-am", content.trim()]);
+    }
+    let (picker, _frecency) = make_picker(&main);
     let (state_sender, state) = std::sync::mpsc::channel();
     let _state = picker.subscribe_repository_state(move |root| {
         let _ = state_sender.send(root.to_path_buf());
     });
     let refs = RefChanges::subscribe(&picker, &main, &main);
-
-    for step in [
-        &["worktree", "add", "-q", "--detach", ".worktrees/inner"][..],
-        &["worktree", "add", "-q", "--detach", "../beside"],
-        &["worktree", "lock", ".worktrees/inner"],
-        &["worktree", "unlock", ".worktrees/inner"],
-        &["worktree", "move", ".worktrees/inner", ".worktrees/moved"],
-        &["worktree", "remove", ".worktrees/moved"],
-    ] {
-        refs.only(
-            &main,
-            || git(&main, step),
-            &format!("git {}", step.join(" ")),
-        );
-    }
-    // Work in another worktree is its own: its admin dir changes, its set does not, and its
-    // operations in progress are not the main checkout's. Only its HEAD is ref state.
-    let beside = root.join("beside");
-    refs.quiet(
-        || git(&beside, &["status", "--short"]),
-        "a status in another worktree",
-    );
-    refs.only(
-        &main,
-        || git(&beside, &["commit", "-q", "--allow-empty", "-m", "beside"]),
-        "a commit on another worktree's detached HEAD",
-    );
-    refs.after(
-        &main,
-        || {
-            git(&beside, &["switch", "-q", "-c", "side"]);
-            fs::write(beside.join("README.md"), "side\n").unwrap();
-            git(&beside, &["commit", "-q", "-am", "side"]);
-        },
-        "a branch of another worktree",
-    );
-    git(&beside, &["switch", "-q", "--detach", "main"]);
-    fs::write(beside.join("README.md"), "other\n").unwrap();
-    git(&beside, &["commit", "-q", "-am", "other"]);
-    refs.fence();
     state.try_iter().for_each(drop);
     for (operation, abort) in [
         ("merge", "--abort"),
         ("cherry-pick", "--abort"),
         ("revert", "--abort"),
     ] {
-        refs.quiet(
+        refs.quiet_leaving(
+            &main.join(".git/worktrees/beside/HEAD"),
             || {
                 // Each stops at its conflict, with its `*_HEAD` in the worktree's admin dir.
                 let _ = try_git(&beside, &[operation, "side"]);
@@ -1091,12 +1200,6 @@ fn hears_the_set_of_worktrees(make_picker: fn(&Path) -> (SharedFilePicker, Share
             "a {operation} in another worktree: {repository:?}"
         );
     }
-    fs::remove_dir_all(root.join("beside")).unwrap();
-    refs.after(
-        &main,
-        || git(&main, &["worktree", "prune"]),
-        "git worktree prune",
-    );
 }
 
 #[test]
@@ -1340,7 +1443,7 @@ fn ref_listeners_of_a_main_checkout_hear_the_heads_of_all_its_worktrees() {
 #[cfg(target_os = "macos")]
 #[test]
 fn ref_listeners_of_a_main_checkout_hear_the_heads_of_all_its_worktrees_natively() {
-    hears_the_heads_of_all_worktrees(make_watched_picker);
+    hears_the_heads_of_all_worktrees(make_native_picker);
 }
 
 fn hears_the_heads_of_all_worktrees(make_picker: fn(&Path) -> (SharedFilePicker, SharedFrecency)) {
@@ -1367,9 +1470,24 @@ fn hears_the_heads_of_all_worktrees(make_picker: fn(&Path) -> (SharedFilePicker,
         (&beside, &main, "beside"),
         (&open, &open, "open"),
     ];
+    // Each time the other of the two tags, so that HEAD moves, and the file that says so.
+    let switch = |worktree: &Path| {
+        let at = |rev: &str| git_output(worktree, &["rev-parse", &format!("{rev}^{{commit}}")]);
+        let tag = if at("HEAD") == at("one") {
+            "two"
+        } else {
+            "one"
+        };
+        switch_to(worktree, tag);
+        let head = git_output(
+            worktree,
+            &["rev-parse", "--path-format=absolute", "--git-path", "HEAD"],
+        );
+        std::path::PathBuf::from(head.trim())
+    };
     let switches = |worktree: &Path, named: &Path, what: &str| {
-        for tag in ["one", "two"] {
-            broad.after(named, || switch_to(worktree, tag), what);
+        for _ in 0..2 {
+            broad.after_one_of(named, |_| switch(worktree), what);
             let heard = narrow.fence();
             assert!(heard.contains(&main), "{what}, narrowly: heard {heard:?}");
         }
@@ -1386,9 +1504,16 @@ fn hears_the_heads_of_all_worktrees(make_picker: fn(&Path) -> (SharedFilePicker,
         },
         "the index of an ignored worktree",
     );
-    broad.after(
+    broad.after_one_of(
         &main,
-        || git(&main, &["worktree", "add", "-q", "--detach", "../late"]),
+        |n| {
+            let name = format!("late-{n}");
+            git(
+                &main,
+                &["worktree", "add", "-q", "--detach", &format!("../{name}")],
+            );
+            main.join(".git/worktrees").join(name).join("HEAD")
+        },
         "another worktree, whose set makes the watches follow",
     );
     narrow.fence();
@@ -1407,7 +1532,7 @@ fn hears_the_heads_of_all_worktrees(make_picker: fn(&Path) -> (SharedFilePicker,
     // Nothing depends on another listener holding the worktree in its scope.
     drop(broad);
     narrow.fence();
-    narrow.after(&main, || switch_to(&open, "one"), "open, narrowly alone");
+    narrow.after_one_of(&main, |_| switch(&open), "open, narrowly alone");
 }
 
 #[test]
@@ -1503,11 +1628,12 @@ fn subscribers_without_ref_listeners_hear_no_ref_changes() {
 }
 
 // With FSEvents, an index of a linked worktree whose main repository lies
-// outside it. A second repository's worktree nested in the index serves as a fence: its git
-// dir lies outside too, so its refs come through the same stream, in order.
+// outside it. A second repository's worktree nested in the index serves as a fence: it is heard
+// once the index took what FSEvents told before.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_linked_worktree_hears_its_refs_with_the_native_watcher() {
+    use std::path::PathBuf;
     let tmp = TempDir::new().unwrap();
     let root = fff_search::path_utils::canonicalize(tmp.path()).unwrap();
     let (main, other) = (root.join("main"), root.join("other"));
@@ -1526,6 +1652,8 @@ fn a_linked_worktree_hears_its_refs_with_the_native_watcher() {
     let beside = root.join("beside");
     git(&main, &["branch", "side"]);
     git(&main, &["branch", "later"]);
+    let witness = fsevents::Witness::of(&root);
+    witness.caught_up();
     let (picker, _frecency) = make_watched_picker(&linked);
     assert_eq!(
         picker.rescan_stats().total,
@@ -1536,92 +1664,140 @@ fn a_linked_worktree_hears_its_refs_with_the_native_watcher() {
     let _state = picker.subscribe_repository_state(move |root| {
         let _ = state_sender.send(root.to_path_buf());
     });
-    let (sender, heard) = std::sync::mpsc::channel();
+    let heard: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let sink = Arc::clone(&heard);
     let _refs = picker.subscribe_ref_changes(&linked, move |root| {
-        let _ = sender.send(root.to_path_buf());
+        sink.lock().push(root.to_path_buf());
     });
-    let fences = std::cell::Cell::new(0);
-    // Returns what was heard before the fence.
-    let fence = || {
-        fences.set(fences.get() + 1);
-        git(&other, &["branch", &format!("fence-{}", fences.get())]);
-        until_heard(&heard, &nested, "the fence")
+    let git_dir = main.join(".git");
+    let head = |worktree: &str| git_dir.join("worktrees").join(worktree).join("HEAD");
+    // Makes a change until a work tree is heard, and returns how often it was made.
+    let step = |work_tree: &Path, what: &str, change: &dyn Fn(usize) -> PathBuf| {
+        let (from, made) = (heard.lock().len(), std::cell::Cell::new(0));
+        let change = |n| {
+            made.set(n + 1);
+            change(n)
+        };
+        let told = || heard.lock()[from..].iter().any(|root| root == work_tree);
+        witness.until_heard(|| what.to_owned(), change, told);
+        made.get()
     };
-    fence();
-    let step = |change: &dyn Fn(), what: &str| {
-        change();
-        until_heard(&heard, &linked, what);
-        fence();
+    // Returns once all that was done before is heard: the other repository's git dir shares its
+    // stream with the main one's, so FSEvents tells all of the main one's first.
+    let fences = std::cell::Cell::new(0);
+    let fence = || {
+        witness.caught_up();
+        fences.set(fences.get() + 1);
+        step(&nested, "the fence", &|n| {
+            let name = format!("fence-{}-{n}", fences.get());
+            git(&other, &["branch", &name]);
+            other.join(".git/refs/heads").join(name)
+        });
+        heard.lock().len()
+    };
+    let times = |from: usize| {
+        (heard.lock()[from..].iter())
+            .filter(|root| **root == linked)
+            .count()
+    };
+    // FSEvents can tell of all the setup once more, the repository's config among it: of a file
+    // only the setup wrote as well.
+    let told_again = |since: usize| witness.told_since(since, &main.join("README.md"));
+    // Detached and back, so each time moves HEAD.
+    let switch = |worktree: &Path, branch: &str, n: usize| {
+        let to = if n.is_multiple_of(2) {
+            "--detach"
+        } else {
+            branch
+        };
+        git(worktree, &["switch", "-q", to]);
     };
 
-    step(
-        &|| git(&main, &["branch", "other"]),
-        "a branch of the main repository",
-    );
-    step(
-        &|| git(&linked, &["switch", "-q", "--detach"]),
-        "the worktree's own HEAD",
-    );
+    step(&linked, "a branch of the main repository", &|n| {
+        git(&main, &["branch", &format!("other-{n}")]);
+        git_dir.join(format!("refs/heads/other-{n}"))
+    });
+    fence();
+    step(&linked, "the worktree's own HEAD", &|n| {
+        switch(&linked, "linked", n);
+        head("linked")
+    });
+    let (from, told) = (fence(), witness.told());
     git(&main, &["switch", "-q", "--detach"]);
-    let before = fence();
-    assert!(
-        !before.contains(&linked),
-        "the main checkout's HEAD is its own: {before:?}"
-    );
-    // A worktree the index does not follow: its HEAD alone, through the recursive watch of
-    // `worktrees`.
-    step(
-        &|| git(&beside, &["switch", "-q", "side"]),
-        "the HEAD of another worktree",
-    );
     fs::write(beside.join("staged.txt"), "staged\n").unwrap();
     git(&beside, &["add", "staged.txt"]);
     git(&beside, &["status", "--short"]);
-    let before = fence();
+    fence();
     assert!(
-        !before.contains(&linked),
-        "the index of another worktree is its own: {before:?}"
+        times(from) == 0 || told_again(told),
+        "the main checkout's HEAD and the index of another worktree are their own"
     );
-    // Upstreams and remotes in the main repository's config, heard at least once and at
-    // most once per write of the config.
+    // A worktree the index does not follow: its HEAD alone, through the recursive watch of the
+    // common dir.
+    step(&linked, "the HEAD of another worktree", &|n| {
+        switch(&beside, "side", n + 1);
+        head("beside")
+    });
+    let (from, told) = (fence(), witness.told());
     // Worktrees added from the main checkout restart no stream: the linked worktree hears refs
-    // events, spelled one way, and no repository event, which a restart's recovery sends.
+    // events, spelled one way, and no repository event.
     state.try_iter().for_each(drop);
-    for n in 0..3 {
-        let what = format!("git worktree add {n}");
-        let path = format!("../added-{n}");
-        git(&main, &["worktree", "add", "-q", "--detach", &path]);
-        until_heard(&heard, &linked, &what);
-        let later = fence();
-        // At most once per write of its admin dir's ref state, whatever a loaded machine
-        // spreads over batches: the dir, `locked` and its removal, `gitdir`, and HEAD twice.
-        let times = 1 + later.iter().filter(|root| **root == linked).count();
-        assert!(times <= 6, "{what}: heard {times} times, {later:?}");
-        let spelled = |root: &std::path::PathBuf| root.as_os_str().to_string_lossy().ends_with('/');
-        assert!(!later.iter().any(spelled), "{what}: {later:?}");
-        let repository: Vec<_> = state.try_iter().collect();
-        assert!(
-            !repository.contains(&linked),
-            "{what} restarted a stream: {repository:?}"
-        );
+    let mut added = 0;
+    for worktree in 0..3 {
+        added += step(&linked, "a worktree added", &|n| {
+            let name = format!("added-{worktree}-{n}");
+            let path = format!("../{name}");
+            git(&main, &["worktree", "add", "-q", "--detach", &path]);
+            head(&name)
+        });
     }
-    // The recursive watch has covered a worktree added since from its first file on.
-    step(
-        &|| git(&root.join("added-0"), &["switch", "-q", "later"]),
-        "the HEAD of a worktree added after the watch began",
+    fence();
+    // At most once per write of an admin dir's ref state, whatever a loaded machine spreads over
+    // batches: the dir, `locked` and its removal, `gitdir`, and HEAD twice.
+    assert!(
+        times(from) <= added * 6 || told_again(told),
+        "{added} worktrees: {}",
+        times(from)
     );
-    for (writes, args) in [
-        (1, &["config", "branch.linked.merge", "refs/heads/main"][..]),
-        (2, &["remote", "add", "origin", "../other"]),
-        (1, &["remote", "set-url", "origin", "../main"]),
-    ] {
-        let what = format!("git {}", args.join(" "));
-        git(&main, args);
-        until_heard(&heard, &linked, &what);
-        let later = fence();
-        let times = 1 + later.iter().filter(|root| **root == linked).count();
-        assert!(times <= writes, "{what}: heard {times} times, {later:?}");
-    }
+    let spelled = |root: &PathBuf| root.as_os_str().to_string_lossy().ends_with('/');
+    assert!(!heard.lock().iter().any(spelled), "{:?}", heard.lock());
+    let repository: Vec<_> = state.try_iter().collect();
+    assert!(
+        !repository.contains(&linked) || told_again(told),
+        "a worktree added told of the linked one: {repository:?}"
+    );
+    // The recursive watch has covered a worktree added since from its first file on.
+    step(&linked, "the HEAD of a worktree added since", &|n| {
+        switch(&root.join("added-0-0"), "later", n + 1);
+        head("added-0-0")
+    });
+    let (from, told) = (fence(), witness.told());
+    // Upstreams and remotes in the main repository's config, heard at least once and at most once
+    // per write of the config: `remote add` writes it twice.
+    let config = |writes: usize, what: &str, args: &dyn Fn(usize) -> Vec<String>| {
+        writes
+            * step(&linked, what, &|n| {
+                git(
+                    &main,
+                    &args(n).iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                git_dir.join("config")
+            })
+    };
+    let line = |line: String| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let writes = config(1, "an upstream", &|n| {
+        line(format!("config branch.linked.merge refs/heads/other-{n}"))
+    }) + config(2, "a remote added", &|n| {
+        line(format!("remote add origin-{n} ../other"))
+    }) + config(1, "a remote's address", &|n| {
+        line(format!("remote set-url origin-0 ../main-{n}"))
+    });
+    fence();
+    assert!(
+        times(from) <= writes || told_again(told),
+        "{writes} writes: {}",
+        times(from)
+    );
     assert_eq!(picker.rescan_stats().total, 0);
 }
 
@@ -1630,6 +1806,7 @@ fn a_linked_worktree_hears_its_refs_with_the_native_watcher() {
 #[cfg(target_os = "macos")]
 #[test]
 fn refs_listeners_of_a_linked_worktree_restart_no_stream() {
+    use std::path::PathBuf;
     let tmp = TempDir::new().unwrap();
     let root = fff_search::path_utils::canonicalize(tmp.path()).unwrap();
     let (main, linked) = (root.join("main"), root.join("linked"));
@@ -1638,50 +1815,41 @@ fn refs_listeners_of_a_linked_worktree_restart_no_stream() {
         &main,
         &["worktree", "add", "-q", "-b", "linked", "../linked"],
     );
-    let (picker, _frecency) = make_watched_picker(&linked);
+    let witness = fsevents::Witness::of(&root);
+    let (picker, _frecency) = make_native_picker(&linked);
+    let since = witness.told();
     let (state_sender, state) = std::sync::mpsc::channel();
     let _state = picker.subscribe_repository_state(move |root| {
         let _ = state_sender.send(root.to_path_buf());
     });
-
-    // A restarted stream announces its repositories at once, from the change that restarts it.
+    // A stream that starts again tells of repositories at once, from the change that starts it. What
+    // FSEvents tells of the setup only now, a second time, is no such start.
+    let admin_dir = main.join(".git/worktrees/linked");
+    let quiet = |what: &str| {
+        let late = (["HEAD", "index", "index.lock"].iter())
+            .any(|name| witness.told_since(since, &admin_dir.join(name)));
+        assert!(state.try_recv().is_err() || late, "{what} started a stream");
+    };
     for round in 0..2 {
-        let (sender, heard) = std::sync::mpsc::channel();
+        let heard: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let sink = Arc::clone(&heard);
         let refs = picker.subscribe_ref_changes(&linked, move |root| {
-            let _ = sender.send(root.to_path_buf());
+            sink.lock().push(root.to_path_buf());
         });
-        assert!(state.try_recv().is_err(), "subscribing announced a restart");
-        git(&main, &["branch", &format!("heard-{round}")]);
-        until_heard(&heard, &linked, "a branch of the main repository");
-        drop(refs);
-        assert!(
-            state.try_recv().is_err(),
-            "unsubscribing announced a restart"
+        quiet("subscribing");
+        witness.until_heard(
+            || "a branch of the main repository".to_owned(),
+            |n| {
+                let name = format!("heard-{round}-{n}");
+                git(&main, &["branch", &name]);
+                main.join(".git/refs/heads").join(name)
+            },
+            || heard.lock().contains(&linked),
         );
+        drop(refs);
+        quiet("unsubscribing");
     }
     assert_eq!(picker.rescan_stats().total, 0);
-}
-
-// Waits until `heard` names `work_tree` and returns what it named before.
-#[cfg(target_os = "macos")]
-fn until_heard(
-    heard: &std::sync::mpsc::Receiver<std::path::PathBuf>,
-    work_tree: &Path,
-    what: &str,
-) -> Vec<std::path::PathBuf> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut before = Vec::new();
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        match heard.recv_timeout(left) {
-            Ok(root) if root == work_tree => return before,
-            Ok(root) => before.push(root),
-            Err(_) => break,
-        }
-    }
-    panic!(
-        "{what}: no ref change of {}, heard {before:?}",
-        work_tree.display()
-    );
 }
 
 // Folds events into index presence, rejecting any the index could not have applied.
@@ -1707,6 +1875,19 @@ fn make_ref_picker(base: &Path) -> (SharedFilePicker, SharedFrecency) {
     if cfg!(target_os = "macos") {
         fff_search::watch::poll_watcher_for(base);
     }
+    make_watched_picker(base)
+}
+
+thread_local! {
+    // Whether this test's index is watched by FSEvents.
+    static NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// As `make_watched_picker`, once FSEvents has told of all that made `base` and what lies beside it.
+#[cfg(target_os = "macos")]
+fn make_native_picker(base: &Path) -> (SharedFilePicker, SharedFrecency) {
+    NATIVE.set(true);
+    fsevents::Witness::of(base.parent().unwrap()).caught_up();
     make_watched_picker(base)
 }
 
@@ -1772,6 +1953,7 @@ struct RefChanges {
     files_id: fff_search::WatchId,
     index: std::path::PathBuf,
     writes: std::cell::Cell<usize>,
+    witness: Option<fsevents::Witness>,
     _subscription: fff_search::ListenerSubscription,
 }
 
@@ -1797,6 +1979,9 @@ impl RefChanges {
             files_id,
             index: index.to_path_buf(),
             writes: std::cell::Cell::new(0),
+            witness: NATIVE
+                .get()
+                .then(|| fsevents::Witness::of(index.parent().unwrap())),
             _subscription: subscription,
         };
         refs.fence();
@@ -1809,9 +1994,55 @@ impl RefChanges {
         self.heard_after(work_tree, change, what);
     }
 
+    // As `after`, for a change that can be made again where FSEvents loses it: `change` makes the
+    // nth one and returns a file it wrote. Returns what the listener named besides.
+    fn after_one_of(
+        &self,
+        work_tree: &Path,
+        mut change: impl FnMut(usize) -> std::path::PathBuf,
+        what: &str,
+    ) -> Vec<std::path::PathBuf> {
+        let Some(witness) = &self.witness else {
+            return self.heard_after(work_tree, || drop(change(0)), what);
+        };
+        let heard = std::cell::RefCell::new(Vec::new());
+        witness.until_heard(
+            || {
+                format!(
+                    "{what}: a ref change of {}, in {heard:?}",
+                    work_tree.display()
+                )
+            },
+            &mut change,
+            || {
+                heard.borrow_mut().extend(self.heard.try_iter());
+                heard.borrow().iter().any(|root| root == work_tree)
+            },
+        );
+        let mut heard = heard.into_inner();
+        heard.extend(self.fence());
+        heard
+    }
+
+    // As `after_one_of`, and the listener names no other work tree for the change.
+    fn only_one_of(
+        &self,
+        work_tree: &Path,
+        change: impl FnMut(usize) -> std::path::PathBuf,
+        what: &str,
+    ) {
+        self.settled();
+        let mut others = self.after_one_of(work_tree, change, what);
+        others.extend(self.settled());
+        others.retain(|root| root != work_tree);
+        assert!(others.is_empty(), "{what}: heard {others:?}");
+    }
+
     // As `after`, and the listener names no other work tree for the change.
     fn only(&self, work_tree: &Path, change: impl FnOnce(), what: &str) {
-        let others: Vec<_> = (self.heard_after(work_tree, change, what).into_iter())
+        self.settled();
+        let heard = self.heard_after(work_tree, change, what);
+        let others: Vec<_> = (heard.into_iter().chain(self.settled()))
             .filter(|root| root != work_tree)
             .collect();
         assert!(others.is_empty(), "{what}: heard {others:?}");
@@ -1825,7 +2056,7 @@ impl RefChanges {
         what: &str,
     ) -> Vec<std::path::PathBuf> {
         change();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + fsevents::limit(Duration::from_secs(10));
         let mut heard = Vec::new();
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.heard.recv_timeout(left) {
@@ -1837,6 +2068,7 @@ impl RefChanges {
                 Err(_) => break,
             }
         }
+        fsevents::told_beside();
         panic!(
             "{what}: no ref change of {}, heard {heard:?}",
             work_tree.display()
@@ -1847,13 +2079,14 @@ impl RefChanges {
     // events of one path coalesce within the debounce window, so a command writing a file
     // twice may still be heard twice.
     fn at_most(&self, most: usize, work_tree: &Path, change: impl FnOnce(), what: &str) {
+        self.settled();
         change();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + fsevents::limit(Duration::from_secs(10));
         let mut heard = Vec::new();
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.heard.recv_timeout(left) {
                 Ok(root) if root == work_tree => {
-                    let later = self.fence();
+                    let later = self.settled();
                     let times = 1 + later.iter().filter(|root| *root == work_tree).count();
                     assert!(times <= most, "{what}: heard {times} times, {later:?}");
                     return;
@@ -1862,6 +2095,7 @@ impl RefChanges {
                 Err(_) => break,
             }
         }
+        fsevents::told_beside();
         panic!(
             "{what}: no ref change of {}, heard {heard:?}",
             work_tree.display()
@@ -1870,9 +2104,43 @@ impl RefChanges {
 
     // Runs `change` and asserts the listener hears nothing of it.
     fn quiet(&self, change: impl FnOnce(), what: &str) {
+        self.settled();
         change();
-        let heard = self.fence();
-        assert!(heard.is_empty(), "{what}: heard {heard:?}");
+        let heard = self.settled();
+        if !heard.is_empty() {
+            fsevents::told_beside();
+            panic!("{what}: heard {heard:?}");
+        }
+    }
+
+    // As `quiet`, for a step that leaves `file` as it was. FSEvents can tell of the last write of a
+    // file once more, seconds later and to every stream: heard then, the step is made again. An event
+    // of the step itself comes without one of the file, or each time.
+    fn quiet_leaving(&self, file: &Path, change: impl Fn(), what: &str) {
+        let written = || {
+            let metadata = fs::metadata(file).unwrap();
+            (metadata.modified().unwrap(), metadata.len())
+        };
+        for _ in 0..3 {
+            self.settled();
+            let (before, since) = (
+                written(),
+                self.witness.as_ref().map(|witness| witness.told()),
+            );
+            change();
+            let heard = self.settled();
+            if heard.is_empty() {
+                return;
+            }
+            let repeated = (self.witness.as_ref().zip(since))
+                .is_some_and(|(witness, since)| witness.told_since(since, file));
+            if !repeated || written() != before {
+                fsevents::told_beside();
+                panic!("{what}: heard {heard:?}");
+            }
+            eprintln!("{what}: FSEvents told of {file:?} again, which did not change");
+        }
+        panic!("{what}: heard each time");
     }
 
     // Events come in order, and a batch's file events go out before its ref changes, so two
@@ -1881,21 +2149,34 @@ impl RefChanges {
     // what the listener heard until then.
     fn fence(&self) -> Vec<std::path::PathBuf> {
         for _ in 0..2 {
-            let sentinel = self.sentinel();
-            fs::write(&sentinel, "sentinel\n").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let left = deadline
-                    .checked_duration_since(Instant::now())
-                    .unwrap_or_else(|| panic!("no event of {}", sentinel.display()));
-                match self.files.recv_timeout(left) {
-                    Ok(event) if event.path == sentinel => break,
-                    Ok(_) => {}
-                    Err(error) => panic!("no event of {}: {error}", sentinel.display()),
+            // FSEvents can lose one, and then another is written.
+            let mut sentinels = Vec::new();
+            let begun = Instant::now();
+            while !(self.files.try_iter()).any(|event| sentinels.contains(&event.path)) {
+                let elapsed = begun.elapsed();
+                let limit = fsevents::limit(Duration::from_secs(10));
+                if elapsed >= limit {
+                    fsevents::told_beside();
+                    panic!("no event of {sentinels:?}");
                 }
+                if elapsed >= Duration::from_secs(5) * sentinels.len() as u32 {
+                    let sentinel = self.sentinel();
+                    fs::write(&sentinel, "sentinel\n").unwrap();
+                    sentinels.push(sentinel);
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
         self.heard.try_iter().collect()
+    }
+
+    // As `fence`, for a step that asserts what was not heard: FSEvents can hold a change back while
+    // a sentinel written after it passes.
+    fn settled(&self) -> Vec<std::path::PathBuf> {
+        if let Some(witness) = &self.witness {
+            witness.caught_up();
+        }
+        self.fence()
     }
 
     fn sentinel(&self) -> std::path::PathBuf {

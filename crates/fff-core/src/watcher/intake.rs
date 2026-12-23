@@ -98,8 +98,7 @@ impl<'a> Context<'a> {
                     continue;
                 }
                 if self.is_git_path(path) {
-                    // Objects never tell of a repository's state.
-                    let objects = (path.components()).any(|part| part.as_os_str() == "objects");
+                    let objects = below_objects(path);
                     let foreign = (self.ref_signals.as_ref())
                         .is_some_and(|signals| signals.foreign_admin_file(path, &self.base_path));
                     if !objects && !foreign {
@@ -193,6 +192,8 @@ impl<'a> Context<'a> {
             } else if self.is_ignore_file(&named.path) {
                 // Its content may change the rules, whatever they say of it.
                 kept.push(Change::IgnoreFile(named.path));
+            } else if matches!(named.kind, EventKind::Modify(ModifyKind::Name(_))) {
+                kept.push(Change::Moved(named.path));
             } else {
                 kept.push(Change::Path {
                     recursive: may_change_a_subtree(named.kind),
@@ -211,11 +212,13 @@ impl<'a> Context<'a> {
             warn!(path = %self.base_path.display(), reason, "Recrawling after lost events");
             #[cfg(test)]
             RECRAWLED.lock().push(self.base_path.clone());
-            return vec![Ok(Change::Root)];
+            return vec![Ok(Change::Root), Ok(Change::AllGitLost)];
         }
         let mut lost = Vec::with_capacity(event.paths.len());
         for path in &event.paths {
             let change = if self.base_path.starts_with(path) {
+                // The git state of the tree went with it.
+                lost.push(Ok(Change::LostGit(path.clone())));
                 Ok(Change::Root)
             } else if self.is_git_path(path) {
                 Ok(Change::LostGit(path.clone()))
@@ -343,6 +346,13 @@ impl PathState {
             _ => Self::Gone,
         }
     }
+}
+
+// Objects never tell of a repository's state. A directory above the repository may have their name.
+fn below_objects(path: &Path) -> bool {
+    let parts: Vec<_> = path.iter().collect();
+    let git_dir = (parts.iter()).rposition(|part| part.as_encoded_bytes().ends_with(b".git"));
+    parts[git_dir.unwrap_or(0)..].contains(&std::ffi::OsStr::new("objects"))
 }
 
 // Why a watcher asks for a recrawl: notify's reason for dropped FSEvents, else coalesced

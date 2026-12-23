@@ -2193,6 +2193,463 @@ fn a_file_replaced_by_a_directory_while_a_set_records_it_leaves_the_index() {
     assert!(!f.is_indexed("foo"), "the replaced file stays indexed");
 }
 
+// FSEvents tells the two names of a rename apart, in either order and seconds apart: whichever
+// comes first, subscribers hear of one rename, and the other name adds nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_rename_whose_names_come_in_batches_of_their_own_is_told_as_one() {
+    let half = |path| event(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), path);
+    for (from, to) in [("a.rs", "b.rs"), ("src/a.rs", "lib/deep/b.rs")] {
+        for new_first in [true, false] {
+            let f = Fixture::new();
+            f.write("kept.rs", "fn kept() {}");
+            f.write(from, "fn a() {}");
+            std::fs::create_dir_all(f.path("lib/deep")).unwrap();
+            f.index();
+            let events = f.subscribe("");
+            std::fs::rename(f.path(from), f.path(to)).unwrap();
+            let mut halves = [half(f.path(to)), half(f.path(from))];
+            if !new_first {
+                halves.reverse();
+            }
+            for event in halves {
+                f.feed([event]);
+            }
+            assert_eq!(
+                told(&f, &events),
+                [(f.path(to), WatchEventKind::Renamed, Some(f.path(from)))],
+                "{from} to {to}, the new name first: {new_first}"
+            );
+        }
+    }
+}
+
+// An event of a write comes late, once its file has another name: that is no removal either.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_late_event_for_a_file_renamed_since_tells_of_the_rename() {
+    for kind in [
+        EventKind::Create(CreateKind::File),
+        EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+    ] {
+        let f = Fixture::new();
+        f.write("old.rs", "fn a() {}");
+        f.index();
+        let events = f.subscribe("");
+        std::fs::rename(f.path("old.rs"), f.path("new.rs")).unwrap();
+        let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        f.feed([event(kind, f.path("old.rs"))]);
+        f.feed([event(renamed, f.path("new.rs"))]);
+        f.feed([event(renamed, f.path("old.rs"))]);
+        let renamed = (
+            f.path("new.rs"),
+            WatchEventKind::Renamed,
+            Some(f.path("old.rs")),
+        );
+        assert_eq!(told(&f, &events), [renamed], "{kind:?}");
+    }
+}
+
+// A file edited and renamed before the index heard of either keeps neither size nor time.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_edited_and_renamed_at_once_is_told_as_renamed() {
+    let half = |path| event(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), path);
+    for first in ["old.rs", "new.rs"] {
+        let f = Fixture::new();
+        f.write("old.rs", "fn a() {}");
+        f.index();
+        let events = f.subscribe("");
+        let mut file = std::fs::File::options()
+            .append(true)
+            .open(f.path("old.rs"))
+            .unwrap();
+        std::io::Write::write_all(&mut file, b" fn b() {}").unwrap();
+        std::fs::rename(f.path("old.rs"), f.path("new.rs")).unwrap();
+        f.feed([half(f.path(first))]);
+        let renamed = (
+            f.path("new.rs"),
+            WatchEventKind::Renamed,
+            Some(f.path("old.rs")),
+        );
+        assert_eq!(told(&f, &events), [renamed], "{first} came first");
+    }
+}
+
+// Renamed twice before the first event: the name in between never was one to the index.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_renamed_twice_quickly_is_told_as_renamed_once() {
+    let half = |path| event(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), path);
+    for order in [
+        ["a.rs", "b.rs", "c.rs"],
+        ["c.rs", "b.rs", "a.rs"],
+        ["b.rs", "c.rs", "a.rs"],
+    ] {
+        let f = Fixture::new();
+        f.write("a.rs", "fn a() {}");
+        f.index();
+        let events = f.subscribe("");
+        std::fs::rename(f.path("a.rs"), f.path("b.rs")).unwrap();
+        std::fs::rename(f.path("b.rs"), f.path("c.rs")).unwrap();
+        for name in order {
+            f.feed([half(f.path(name))]);
+        }
+        let renamed = (
+            f.path("c.rs"),
+            WatchEventKind::Renamed,
+            Some(f.path("a.rs")),
+        );
+        assert_eq!(told(&f, &events), [renamed], "{order:?}");
+    }
+}
+
+// A disk image mounted below the index, of a file system that is not the index's own.
+#[cfg(target_os = "macos")]
+struct Volume(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Volume {
+    fn mounted(images: &std::path::Path, format: &str, at: PathBuf) -> Self {
+        std::fs::create_dir_all(&at).unwrap();
+        let image = images.join(format!("{}.dmg", at.file_name().unwrap().display()));
+        let (image, at_name) = (image.to_str().unwrap(), at.to_str().unwrap());
+        let made = [
+            "create", "-quiet", "-size", "40m", "-volname", "T", "-fs", format, image,
+        ];
+        let mount = [
+            "attach",
+            "-quiet",
+            "-nobrowse",
+            "-mountpoint",
+            at_name,
+            image,
+        ];
+        for args in [&made[..], &mount[..]] {
+            let done = Command::new("hdiutil").args(args).output().unwrap();
+            let error = String::from_utf8_lossy(&done.stderr);
+            assert!(done.status.success(), "hdiutil {args:?}: {error}");
+        }
+        Self(at)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&self.0)
+            .status();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn inode(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    path.symlink_metadata().unwrap().ino()
+}
+
+// One file is deleted and another created, whose names come in batches of their own.
+#[cfg(target_os = "macos")]
+fn a_deletion_and_a_creation_are_no_rename(f: &Fixture, old: &str, new: &str) {
+    for new_first in [true, false] {
+        f.write(old, "the old file");
+        f.index();
+        let events = f.subscribe("");
+        let freed = inode(&f.path(old));
+        f.remove(old);
+        f.write(new, "another file, and longer");
+        assert_eq!(inode(&f.path(new)), freed, "the numbers this is about");
+        let mut halves = [
+            create(f.path(new)),
+            event(EventKind::Remove(RemoveKind::File), f.path(old)),
+        ];
+        if !new_first {
+            halves.reverse();
+        }
+        for event in halves {
+            f.feed([event]);
+        }
+        let mut heard = told(f, &events);
+        heard.sort_by_key(|(path, ..)| path.clone());
+        let mut expected = [
+            (f.path(new), WatchEventKind::Created, None),
+            (f.path(old), WatchEventKind::Removed, None),
+        ];
+        expected.sort_by_key(|(path, ..)| path.clone());
+        assert_eq!(heard, expected, "the new name first: {new_first}");
+        f.remove(new);
+    }
+}
+
+// FAT gives a new file the inode a deleted one freed at once.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_with_the_inode_of_a_deleted_one_is_no_rename_on_fat() {
+    let images = tempfile::tempdir().unwrap();
+    let f = Fixture::new();
+    let _volume = Volume::mounted(images.path(), "FAT32", f.path("fat"));
+    a_deletion_and_a_creation_are_no_rename(&f, "fat/old.txt", "fat/new.txt");
+}
+
+// Two volumes below one index count their inodes alike.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_with_the_inode_of_one_deleted_on_another_volume_is_no_rename() {
+    let images = tempfile::tempdir().unwrap();
+    let f = Fixture::new();
+    let _volumes = ["one", "two"].map(|name| Volume::mounted(images.path(), "HFS+", f.path(name)));
+    f.write("kept.rs", "fn kept() {}");
+    // A volume counts up from file to file: files bring the one behind to the other's number.
+    let next = || {
+        f.write("two/probe", "");
+        let inode = inode(&f.path("two/probe"));
+        f.remove("two/probe");
+        inode + 1
+    };
+    f.write("one/old.txt", "the old file");
+    let (mut wanted, mut free) = (inode(&f.path("one/old.txt")), next());
+    while wanted != free {
+        if wanted < free {
+            f.remove("one/old.txt");
+            f.write("one/old.txt", "the old file");
+            wanted = inode(&f.path("one/old.txt"));
+        } else {
+            free = next();
+        }
+    }
+    f.index();
+    let events = f.subscribe("");
+    f.remove("one/old.txt");
+    f.write("two/new.txt", "another file, and longer");
+    assert_eq!(
+        inode(&f.path("two/new.txt")),
+        wanted,
+        "the numbers this is about"
+    );
+    f.feed([create(f.path("two/new.txt"))]);
+    f.feed([event(
+        EventKind::Remove(RemoveKind::File),
+        f.path("one/old.txt"),
+    )]);
+    let expected = [
+        (f.path("one/old.txt"), WatchEventKind::Removed, None),
+        (f.path("two/new.txt"), WatchEventKind::Created, None),
+    ];
+    assert_eq!(told(&f, &events), expected);
+}
+
+// Across the index's edge there is no pair: out is a removal and in a creation.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_moved_out_is_removed_and_one_moved_in_is_created() {
+    let half = |path| event(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), path);
+    let f = Fixture::new();
+    f.write("leaving.rs", "fn leaving() {}");
+    f.index();
+    let events = f.subscribe("");
+    let outside = tempfile::tempdir_in(f.base.parent().unwrap()).unwrap();
+    std::fs::rename(f.path("leaving.rs"), outside.path().join("left.rs")).unwrap();
+    f.feed([half(f.path("leaving.rs"))]);
+    let left = (f.path("leaving.rs"), WatchEventKind::Removed, None);
+    assert_eq!(told(&f, &events), [left]);
+
+    std::fs::write(outside.path().join("new.rs"), "fn new() {}").unwrap();
+    std::fs::rename(outside.path().join("new.rs"), f.path("new.rs")).unwrap();
+    f.feed([half(f.path("new.rs"))]);
+    let arrived = (f.path("new.rs"), WatchEventKind::Created, None);
+    assert_eq!(told(&f, &events), [arrived]);
+}
+
+// A file moved where the rules ignore it leaves the index, and its new name stays unread.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_moved_into_an_ignored_directory_is_removed() {
+    let f = Fixture::with_git();
+    f.write(".gitignore", "build/\n*.log\n");
+    f.write("a.rs", "fn a() {}");
+    f.write("b.rs", "fn b() {}");
+    std::fs::create_dir(f.path("build")).unwrap();
+    f.index();
+    let events = f.subscribe("");
+    f.write("c.rs", "fn c() {}");
+    f.index();
+    for (from, to) in [
+        ("a.rs", "build/a.rs"),
+        ("b.rs", "b.log"),
+        ("c.rs", ".git/c.rs"),
+    ] {
+        std::fs::rename(f.path(from), f.path(to)).unwrap();
+        f.feed([event(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            f.path(from),
+        )]);
+        assert_eq!(
+            told(&f, &events),
+            [(f.path(from), WatchEventKind::Removed, None)]
+        );
+        assert!(!f.is_indexed(to));
+    }
+}
+
+// An editor's save renames a new file over the old one: its content changed, its name did not.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_saved_by_renaming_another_over_it_is_modified() {
+    let f = Fixture::new();
+    f.write("a.rs", "fn a() {}");
+    f.index();
+    let events = f.subscribe("");
+    f.write("a.rs.tmp", "fn b() {}");
+    std::fs::rename(f.path("a.rs.tmp"), f.path("a.rs")).unwrap();
+    f.feed([event(
+        EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        f.path("a.rs"),
+    )]);
+    let saved = (f.path("a.rs"), WatchEventKind::Modified, None);
+    assert_eq!(told(&f, &events), [saved]);
+}
+
+// A directory's own event comes late and has it walked, once files left it for other names.
+#[cfg(target_os = "macos")]
+#[test]
+fn files_a_walk_no_longer_lists_are_told_as_renamed() {
+    let f = Fixture::new();
+    f.write("src/a.rs", "fn a() {}");
+    f.write("src/b.rs", "fn b() {}");
+    f.write("src/gone.rs", "fn gone() {}");
+    f.write("vendor/c.rs", "fn c() {}");
+    f.index();
+    let events = f.subscribe("");
+    std::fs::rename(f.path("src/a.rs"), f.path("vendor/a.rs")).unwrap();
+    std::fs::rename(f.path("src/b.rs"), f.path("src/later.rs")).unwrap();
+    f.remove("src/gone.rs");
+    f.feed([event(EventKind::Create(CreateKind::Folder), f.path("src"))]);
+    let expected = [
+        ("src/gone.rs", WatchEventKind::Removed, None),
+        (
+            "src/later.rs",
+            WatchEventKind::Renamed,
+            Some(f.path("src/b.rs")),
+        ),
+        (
+            "vendor/a.rs",
+            WatchEventKind::Renamed,
+            Some(f.path("src/a.rs")),
+        ),
+    ];
+    let expected = expected.map(|(path, kind, from)| (f.path(path), kind, from));
+    assert_eq!(told(&f, &events), expected);
+    f.assert_no_rescan(&f.all_rescans(), "following renamed files");
+}
+
+// Files that came into a new directory from several places, its creation heard first.
+#[cfg(target_os = "macos")]
+#[test]
+fn files_moved_into_a_new_directory_are_told_as_renamed() {
+    let f = Fixture::new();
+    for name in ["a.rs", "src/b.rs"] {
+        f.write(name, &format!("fn f() {{}} // {name}"));
+    }
+    f.index();
+    let events = f.subscribe("");
+    std::fs::create_dir(f.path("pkg")).unwrap();
+    std::fs::rename(f.path("a.rs"), f.path("pkg/a.rs")).unwrap();
+    std::fs::rename(f.path("src/b.rs"), f.path("pkg/b.rs")).unwrap();
+    f.write("pkg/new.rs", "fn new() {}");
+    f.feed([event(EventKind::Create(CreateKind::Folder), f.path("pkg"))]);
+    let told = told(&f, &events);
+    let expected = [
+        ("pkg/a.rs", WatchEventKind::Renamed, Some(f.path("a.rs"))),
+        (
+            "pkg/b.rs",
+            WatchEventKind::Renamed,
+            Some(f.path("src/b.rs")),
+        ),
+        ("pkg/new.rs", WatchEventKind::Created, None),
+    ];
+    assert_eq!(
+        told,
+        expected.map(|(path, kind, from)| (f.path(path), kind, from))
+    );
+    assert!(!f.is_indexed("a.rs") && !f.is_indexed("src/b.rs"));
+}
+
+// Of two names of one file, both in the index, one goes: the other was not renamed to.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_hard_link_removed_beside_another_is_removed() {
+    let f = Fixture::new();
+    f.write("kept.rs", "fn kept() {}");
+    std::fs::hard_link(f.path("kept.rs"), f.path("link.rs")).unwrap();
+    f.index();
+    let events = f.subscribe("");
+    f.remove("link.rs");
+    f.feed([event(
+        EventKind::Remove(RemoveKind::File),
+        f.path("link.rs"),
+    )]);
+    let removed = (f.path("link.rs"), WatchEventKind::Removed, None);
+    assert_eq!(told(&f, &events), [removed]);
+}
+
+// A second name of a file that stays is no rename.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_hard_link_renamed_beside_its_file_is_created() {
+    let f = Fixture::new();
+    f.write("kept.rs", "fn kept() {}");
+    f.index();
+    let events = f.subscribe("");
+    std::fs::hard_link(f.path("kept.rs"), f.path("tmp")).unwrap();
+    std::fs::rename(f.path("tmp"), f.path("link.rs")).unwrap();
+    f.feed([event(
+        EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        f.path("link.rs"),
+    )]);
+    let linked = (f.path("link.rs"), WatchEventKind::Created, None);
+    assert_eq!(told(&f, &events), [linked]);
+}
+
+// A directory's rename names the directory alone: its files are paired whichever name is first.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_directory_renamed_in_batches_of_their_own_renames_its_files() {
+    let half = |path| event(EventKind::Modify(ModifyKind::Name(RenameMode::Any)), path);
+    for order in [["old", "new/place"], ["new/place", "old"]] {
+        let f = Fixture::new();
+        f.write("old/a.rs", "fn a() {}");
+        f.write("old/sub/b.rs", "fn b() {}");
+        std::fs::create_dir(f.path("new")).unwrap();
+        f.index();
+        let events = f.subscribe("");
+        std::fs::rename(f.path("old"), f.path("new/place")).unwrap();
+        for name in order {
+            f.feed([half(f.path(name))]);
+        }
+        let renamed = ["a.rs", "sub/b.rs"].map(|rel| {
+            let (to, from) = (f.path("new/place").join(rel), f.path("old").join(rel));
+            (to, WatchEventKind::Renamed, Some(from))
+        });
+        assert_eq!(told(&f, &events), renamed, "{order:?}");
+    }
+}
+
+// What subscribers heard of the batches fed so far, in path order.
+#[cfg(target_os = "macos")]
+fn told(
+    f: &Fixture,
+    events: &mpsc::Receiver<Vec<WatchEvent>>,
+) -> Vec<(PathBuf, WatchEventKind, Option<PathBuf>)> {
+    f.picker.watch_registry().wait_for_dispatch();
+    let mut told: Vec<_> = (events.try_iter().flatten())
+        .map(|event| (event.path, event.kind, event.from))
+        .collect();
+    told.sort_by(|a, b| a.0.cmp(&b.0));
+    told
+}
+
 struct Fixture {
     base: PathBuf,
     picker: SharedFilePicker,
@@ -2550,7 +3007,8 @@ fn moving_a_file_into_a_new_directory_is_one_rename_as_the_backend_paired_it() {
 }
 
 // A polling pass saw `pkg` before `mv src/old.rs pkg/`, and the next one names the move: the
-// first batch's walk of the directory creates the file, and the second removes its source.
+// first batch's walk of the directory creates the file, and the second removes its source. On macOS
+// the file's inode tells of the rename at once.
 #[test]
 fn a_move_split_across_batches_creates_the_file_before_its_source_is_removed() {
     let f = Fixture::new();
@@ -2570,15 +3028,17 @@ fn a_move_split_across_batches_creates_the_file_before_its_source_is_removed() {
         .flat_map(|(batch, events)| events.into_iter().map(move |e| (batch, e.kind, e.path)))
         .collect();
     assert!(f.is_indexed("pkg/old.rs"));
-    assert_eq!(
-        received,
-        [
-            (0, WatchEventKind::Created, f.path("pkg/old.rs")),
-            (1, WatchEventKind::Removed, f.path("src/old.rs")),
-            // A named file is a change whatever its stat says.
-            (1, WatchEventKind::Modified, f.path("pkg/old.rs")),
-        ]
-    );
+    let mut expected = vec![
+        (0, WatchEventKind::Created, f.path("pkg/old.rs")),
+        (1, WatchEventKind::Removed, f.path("src/old.rs")),
+        // A named file is a change whatever its stat says.
+        (1, WatchEventKind::Modified, f.path("pkg/old.rs")),
+    ];
+    if cfg!(target_os = "macos") {
+        expected[0].1 = WatchEventKind::Renamed;
+        expected.remove(1);
+    }
+    assert_eq!(received, expected);
 }
 
 // A tool keeping mtimes (rsync -a, cp -p) replaces a file with same-size content, its event lost:
@@ -2672,9 +3132,12 @@ fn kept_paths(f: &Fixture, events: &[DebouncedEvent]) -> Vec<PathBuf> {
     let repo = repository.at(workspace.as_ref());
     (super::intake::intake(&f.picker, events, repo).into_iter())
         .flat_map(|change| match change {
-            Change::Path { path, .. } | Change::Lost(path) | Change::IgnoreFile(path) => vec![path],
+            Change::Path { path, .. }
+            | Change::Moved(path)
+            | Change::Lost(path)
+            | Change::IgnoreFile(path) => vec![path],
             Change::Renamed(from, to) => vec![from, to],
-            Change::Root | Change::Git(_) | Change::LostGit(_) => Vec::new(),
+            Change::Root | Change::Git(_) | Change::LostGit(_) | Change::AllGitLost => Vec::new(),
         })
         .collect()
 }

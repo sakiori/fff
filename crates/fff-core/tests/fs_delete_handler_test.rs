@@ -13,6 +13,10 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[path = "support/fsevents.rs"]
+#[allow(dead_code)]
+mod fsevents;
+
 fn setup_temp_git_repo() -> (PathBuf, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
@@ -42,11 +46,55 @@ fn setup_temp_git_repo() -> (PathBuf, tempfile::TempDir) {
     (dir, tmp)
 }
 
+// Creates a file and deletes it, each until an event of it is `heard`.
+fn hears_a_creation_and_a_deletion(
+    witness: &fsevents::Witness,
+    dir: &std::path::Path,
+    mut heard: impl FnMut() -> Vec<Event>,
+) {
+    let file_path = dir.join("testfile.txt");
+    let mut events: Vec<Event> = Vec::new();
+    let create = || fs::write(&file_path, "content\n").unwrap();
+    witness.until_heard(
+        || "the Create event of testfile.txt".to_owned(),
+        |_| {
+            create();
+            file_path.clone()
+        },
+        || {
+            events.extend(heard());
+            (events.iter()).any(|event| event.paths.contains(&file_path))
+        },
+    );
+
+    // Drain what is left of the create
+    std::thread::sleep(Duration::from_millis(500));
+    heard();
+    let mut events: Vec<Event> = Vec::new();
+    witness.until_heard(
+        || "the Remove event of testfile.txt".to_owned(),
+        |attempt| {
+            if attempt > 0 {
+                create();
+            }
+            fs::remove_file(&file_path).unwrap();
+            file_path.clone()
+        },
+        || {
+            events.extend(heard());
+            (events.iter()).any(|event| {
+                matches!(event.kind, EventKind::Remove(_)) && event.paths.contains(&file_path)
+            })
+        },
+    );
+}
+
 /// Raw notify watcher: single NonRecursive watch on a directory.
 /// Create a file, delete it, check if Remove event is delivered.
 #[test]
 fn raw_notify_nonrecursive_detects_deletion() {
     let (dir, _tmp) = setup_temp_git_repo();
+    let witness = fsevents::Witness::of(&dir);
     let (tx, rx) = mpsc::channel();
 
     let config = Config::default()
@@ -74,57 +122,7 @@ fn raw_notify_nonrecursive_detects_deletion() {
     // Drain any startup events
     while rx.try_recv().is_ok() {}
 
-    // Create a file
-    let file_path = dir.join("testfile.txt");
-    fs::write(&file_path, "content\n").unwrap();
-
-    // Wait for create event
-    let mut got_create = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(ev) => {
-                eprintln!("  [create phase] event: {:?} paths={:?}", ev.kind, ev.paths);
-                if matches!(ev.kind, EventKind::Create(_)) && ev.paths.contains(&file_path) {
-                    got_create = true;
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => break,
-        }
-    }
-    assert!(got_create, "Expected Create event for testfile.txt");
-
-    // Drain remaining events from the create
-    std::thread::sleep(Duration::from_millis(300));
-    while rx.try_recv().is_ok() {}
-
-    // Delete the file
-    fs::remove_file(&file_path).unwrap();
-    eprintln!("  File deleted: {}", file_path.display());
-
-    // Wait for any event related to the deletion
-    let mut got_removal_event = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(ev) => {
-                eprintln!("  [delete phase] event: {:?} paths={:?}", ev.kind, ev.paths);
-                if ev.paths.contains(&file_path) {
-                    got_removal_event = true;
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => break,
-        }
-    }
-
-    assert!(
-        got_removal_event,
-        "Expected some event for deleted testfile.txt but got none within 5s"
-    );
+    hears_a_creation_and_a_deletion(&witness, &dir, || rx.try_iter().collect());
 }
 
 /// Same test but with MULTIPLE NonRecursive watches (base + src + .git)
@@ -132,6 +130,7 @@ fn raw_notify_nonrecursive_detects_deletion() {
 #[test]
 fn raw_notify_multi_nonrecursive_detects_deletion() {
     let (dir, _tmp) = setup_temp_git_repo();
+    let witness = fsevents::Witness::of(&dir);
     let (tx, rx) = mpsc::channel();
 
     let config = Config::default()
@@ -163,60 +162,7 @@ fn raw_notify_multi_nonrecursive_detects_deletion() {
     std::thread::sleep(Duration::from_millis(500));
     while rx.try_recv().is_ok() {}
 
-    // Create a file in root dir
-    let file_path = dir.join("testfile.txt");
-    fs::write(&file_path, "content\n").unwrap();
-
-    // Wait for create event
-    let mut got_create = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(ev) => {
-                eprintln!("  [multi-create] event: {:?} paths={:?}", ev.kind, ev.paths);
-                if matches!(ev.kind, EventKind::Create(_)) && ev.paths.contains(&file_path) {
-                    got_create = true;
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => break,
-        }
-    }
-    assert!(
-        got_create,
-        "Expected Create event for testfile.txt with multi-watch"
-    );
-
-    // Drain
-    std::thread::sleep(Duration::from_millis(300));
-    while rx.try_recv().is_ok() {}
-
-    // Delete the file
-    fs::remove_file(&file_path).unwrap();
-    eprintln!("  File deleted: {}", file_path.display());
-
-    // Wait for any event related to the deletion
-    let mut got_removal_event = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(ev) => {
-                eprintln!("  [multi-delete] event: {:?} paths={:?}", ev.kind, ev.paths);
-                if ev.paths.contains(&file_path) {
-                    got_removal_event = true;
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => break,
-        }
-    }
-
-    assert!(
-        got_removal_event,
-        "Expected some event for deleted testfile.txt with multi-watch but got none within 5s"
-    );
+    hears_a_creation_and_a_deletion(&witness, &dir, || rx.try_iter().collect());
 }
 
 /// Test with debouncer (matching exactly what fff uses)
@@ -225,16 +171,19 @@ fn debounced_nonrecursive_detects_deletion() {
     use notify_debouncer_full::{DebounceEventResult, NoCache, new_debouncer_opt};
 
     let (dir, _tmp) = setup_temp_git_repo();
+    let witness = fsevents::Witness::of(&dir);
     let (tx, rx) = mpsc::channel();
 
-    let config = Config::default()
+    let notify_config = Config::default()
         .with_follow_symlinks(false)
         .with_event_kinds(EventKindMask::CORE);
 
     let mut debouncer: notify_debouncer_full::Debouncer<RecommendedWatcher, NoCache> =
         new_debouncer_opt(
-            Duration::from_millis(250),
-            Some(Duration::from_millis(125)),
+            notify_debouncer_full::Config::default()
+                .with_timeout(Duration::from_millis(50))
+                .with_tick_rate(Duration::from_millis(25))
+                .with_notify_config(notify_config),
             move |result: DebounceEventResult| {
                 if let Ok(events) = result {
                     for ev in events {
@@ -247,7 +196,6 @@ fn debounced_nonrecursive_detects_deletion() {
                 }
             },
             NoCache::new(),
-            config,
         )
         .unwrap();
 
@@ -266,55 +214,7 @@ fn debounced_nonrecursive_detects_deletion() {
     std::thread::sleep(Duration::from_secs(1));
     while rx.try_recv().is_ok() {}
 
-    // Create file
-    let file_path = dir.join("testfile.txt");
-    fs::write(&file_path, "content\n").unwrap();
-
-    let mut got_create = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(ev) => {
-                if ev.event.paths.contains(&file_path) {
-                    got_create = true;
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => break,
-        }
-    }
-    assert!(got_create, "Expected Create event via debouncer");
-
-    // Wait for debounce to fully flush
-    std::thread::sleep(Duration::from_millis(500));
-    while rx.try_recv().is_ok() {}
-
-    // Delete
-    fs::remove_file(&file_path).unwrap();
-    eprintln!("  File deleted: {}", file_path.display());
-
-    // Wait for ANY event for this path
-    let mut got_event = false;
-    let mut event_kind = String::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(ev) => {
-                if ev.event.paths.contains(&file_path) {
-                    event_kind = format!("{:?}", ev.event.kind);
-                    got_event = true;
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => break,
-        }
-    }
-
-    assert!(
-        got_event,
-        "Expected some event for deleted testfile.txt via debouncer but got none within 5s"
-    );
-    eprintln!("  Got event kind: {}", event_kind);
+    hears_a_creation_and_a_deletion(&witness, &dir, || {
+        rx.try_iter().map(|event| event.event).collect()
+    });
 }

@@ -9,6 +9,14 @@ const COARSE_TICK: Duration = Duration::from_secs(2);
 // No sub-second part reaches it: an entry recorded racily, as Git smudges one by its size.
 const SMUDGED: u32 = u32::MAX;
 
+// What an entry keeps of its file's inode. macOS finds a renamed file by it, so there it is the
+// inode itself, up to `INODE_BITS`; elsewhere a rename names both paths, and a hash that only tells
+// files apart does. 0 is none.
+#[cfg(target_os = "macos")]
+pub(crate) type Inode = u64;
+#[cfg(not(target_os = "macos"))]
+pub(crate) type Inode = u32;
+
 // The stat fields Git's `core.checkStat` compares: size, mtime with nanoseconds, and inode and
 // ctime folded into `stamp`; `inode` alone follows a rename. Both are 0 on platforms without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +25,7 @@ pub(crate) struct Stat {
     pub(crate) modified: u64,
     pub(crate) nanos: u32,
     pub(crate) stamp: u32,
-    pub(crate) inode: u32,
+    pub(crate) inode: Inode,
 }
 
 impl Stat {
@@ -88,7 +96,60 @@ pub(crate) fn stamp_of(inode: u64, changed_ns: i64) -> u32 {
     (crate::types::fixed_hasher().hash_one((inode, changed_ns)) as u32).max(1)
 }
 
-pub(crate) fn inode_of(inode: u64) -> u32 {
+// An entry has room for this much of an inode: APFS counts up from 0 and gives none twice, so a
+// volume reaches it after a million million files.
+#[cfg(target_os = "macos")]
+const INODE_BITS: u32 = 40;
+
+// A larger inode counts as none: a rename of its file is then told as one only where both names
+// come in one batch, else as a removal and a creation. Changes of the file are seen as ever, as
+// `stamp` is made of the whole inode.
+#[cfg(target_os = "macos")]
+pub(crate) fn inode_of(inode: u64) -> Inode {
+    match inode >> INODE_BITS {
+        0 => inode,
+        _ => 0,
+    }
+}
+
+// An inode as an entry holds it, without the padding a whole `u64` would bring.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PackedInode([u8; INODE_BITS as usize / 8]);
+
+#[cfg(target_os = "macos")]
+impl PackedInode {
+    pub(crate) fn of(inode: Inode) -> Self {
+        let mut packed = Self::default();
+        let length = packed.0.len();
+        packed.0.copy_from_slice(&inode.to_le_bytes()[..length]);
+        packed
+    }
+
+    pub(crate) fn get(self) -> Inode {
+        let mut whole = [0; 8];
+        whole[..self.0.len()].copy_from_slice(&self.0);
+        Inode::from_le_bytes(whole)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PackedInode(Inode);
+
+#[cfg(not(target_os = "macos"))]
+impl PackedInode {
+    pub(crate) fn of(inode: Inode) -> Self {
+        Self(inode)
+    }
+
+    pub(crate) fn get(self) -> Inode {
+        self.0
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn inode_of(inode: u64) -> Inode {
     (crate::types::fixed_hasher().hash_one(inode) as u32).max(1)
 }
 
@@ -161,5 +222,19 @@ mod tests {
         assert!(read_regular(&fifo).is_none());
         std::fs::write(dir.path().join("a"), "alpha").unwrap();
         assert_eq!(read_regular(&dir.path().join("a")).unwrap(), b"alpha");
+    }
+
+    // 40,000 entries are read for each search, so an entry stays within one cache line.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_entry_holds_an_inode_of_40_bits_in_64_bytes() {
+        assert_eq!(std::mem::size_of::<crate::types::FileItem>(), 64);
+        for inode in [1, 4_600_000_000, (1 << INODE_BITS) - 1] {
+            assert_eq!(PackedInode::of(inode_of(inode)).get(), inode);
+        }
+        // A larger one is none, never the inode of another file, and its file's changes still show.
+        let larger = (1 << INODE_BITS) + 7;
+        assert_eq!(PackedInode::of(inode_of(larger)).get(), 0);
+        assert_ne!(stamp_of(larger, 1), stamp_of(larger, 2));
     }
 }

@@ -8,6 +8,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "support/fsevents.rs"]
+#[allow(dead_code)]
+mod fsevents;
+
 fn make_watched_picker(base: &Path) -> (SharedFilePicker, SharedFrecency) {
     make_watched_picker_with_cooldown(base, None)
 }
@@ -16,6 +20,7 @@ fn make_watched_picker_with_cooldown(
     base: &Path,
     rescan_cooldown: Option<Duration>,
 ) -> (SharedFilePicker, SharedFrecency) {
+    fsevents::watch_beside(base);
     let shared_picker = SharedFilePicker::default();
     let shared_frecency = SharedFrecency::noop();
 
@@ -67,14 +72,18 @@ fn search_dirs(picker: &SharedFilePicker, query: &str) -> Vec<String> {
 }
 
 fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + fsevents::limit(timeout);
     while Instant::now() < deadline {
         if cond() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    cond()
+    let held = cond();
+    if !held {
+        fsevents::told_beside();
+    }
+    held
 }
 
 #[test]
@@ -202,22 +211,25 @@ fn deleting_last_file_keeps_directory_visible() {
     fs::write(base.join("lonely/only.rs"), "x").unwrap();
     fs::write(base.join("keep.rs"), "x").unwrap();
 
+    let witness = fsevents::Witness::of(&base);
     let (picker, _frecency) = make_watched_picker(&base);
 
     // the file goes away but the directory itself still exists on disk
-    fs::remove_file(base.join("lonely/only.rs")).unwrap();
-
-    assert!(
-        wait_until(
-            || {
-                let guard = picker.read().unwrap();
-                let p = guard.as_ref().unwrap();
-                p.get_file_by_path(base.join("lonely/only.rs"))
-                    .is_none_or(|f| f.is_deleted())
-            },
-            Duration::from_secs(10)
-        ),
-        "file removal must be applied"
+    let only = base.join("lonely/only.rs");
+    witness.until_heard(
+        || "file removal must be applied".to_owned(),
+        |attempt| {
+            if attempt > 0 {
+                fs::write(&only, "x").unwrap();
+            }
+            fs::remove_file(&only).unwrap();
+            only.clone()
+        },
+        || {
+            let guard = picker.read().unwrap();
+            let p = guard.as_ref().unwrap();
+            p.get_file_by_path(&only).is_none_or(|f| f.is_deleted())
+        },
     );
     assert!(
         search_dirs(&picker, "lonely")

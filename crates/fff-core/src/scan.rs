@@ -663,7 +663,7 @@ pub(crate) mod tests {
             let pending = (shared.read().unwrap().as_ref())
                 .is_some_and(|picker| picker.background_status().is_scan_pending());
             walks > 0
-                && times_reached(root, Stage::Finished) == walks
+                && times_reached(root, Stage::Finished) >= walks
                 && shared.wait_for_indexing_complete(Duration::ZERO)
                 && !pending
         });
@@ -2053,6 +2053,58 @@ pub(crate) mod tests {
         assert_eq!(times_owed_alone(&root), 0);
     }
 
+    // The system refuses for a while to watch the tree again: the index reads failed and answers from
+    // its last scan. It asks again by itself, holds what changed meanwhile and tells of it.
+    #[test]
+    fn an_index_the_system_refused_to_watch_is_watched_again_by_itself() {
+        let (_tmp, root) = canonical_tempdir();
+        std::fs::write(root.join("kept.rs"), "fn kept() {}\n").unwrap();
+        let shared = SharedFilePicker::default();
+        start_with_interval(&shared, &root, false, Some(Duration::from_millis(100)));
+        assert!(shared.wait_for_watcher(Duration::from_secs(20)));
+        settle(&shared, &root);
+        let rescans = Arc::new(AtomicUsize::new(0));
+        let heard = Arc::clone(&rescans);
+        let _watch = shared.watch("", Default::default(), move |_, events| {
+            let rescans = (events.iter()).filter(|e| e.kind == crate::WatchEventKind::Rescan);
+            heard.fetch_add(rescans.count(), Ordering::SeqCst);
+        });
+        let status = shared.read().unwrap().as_ref().unwrap().background_status();
+
+        let refused = &crate::watch::REFUSED;
+        refused.lock().push(root.clone());
+        crate::watch::panicking_task_for(&root);
+        drop(shared.subscribe_ref_changes(&root, |_| {}));
+        std::fs::write(root.join("meanwhile.rs"), "fn meanwhile() {}\n").unwrap();
+        // At once, and again a second later.
+        eventually("asked again", || times_reached(&root, Stage::Claimed) == 2);
+        settle(&shared, &root);
+        assert_eq!(status.watcher(), crate::WatcherStatus::Failed);
+        assert_eq!(live_files(&shared), ["kept.rs"]);
+        assert_eq!(times_reached(&root, Stage::Walked), 1);
+        // A program that asks for a rescan gets one, watched or not.
+        shared
+            .trigger_full_rescan_async(&SharedFrecency::noop())
+            .unwrap();
+        eventually("rescanned", || live_files(&shared).len() == 2);
+        settle(&shared, &root);
+        assert_eq!(status.watcher(), crate::WatcherStatus::Failed);
+        std::fs::remove_file(root.join("kept.rs")).unwrap();
+        let before = rescans.load(Ordering::SeqCst);
+
+        refused.lock().retain(|path| *path != root);
+        shared.end_rescan_cooldown();
+        eventually("watched again", || {
+            status.watcher() == crate::WatcherStatus::Ready
+        });
+        settle(&shared, &root);
+        assert_eq!(live_files(&shared), ["meanwhile.rs"]);
+        eventually("subscribers hear of the rebuild", || {
+            rescans.load(Ordering::SeqCst) == before + 1
+        });
+        assert_eq!(times_owed_alone(&root), 0);
+    }
+
     // A rebuild after a loss whose walk fails keeps its new watcher, which reports, and is
     // owed again: it runs once the interval has passed.
     #[test]
@@ -2692,6 +2744,8 @@ pub(crate) mod tests {
                 &worktree.to_string_lossy(),
             ],
         );
+        let witnesses = [&root, &beside].map(|dir| crate::watch::fsevents::Witness::of(dir));
+        (witnesses.iter()).for_each(|witness| witness.caught_up());
         watch_with(&root);
         let shared = SharedFilePicker::default();
         let created = Instant::now();
@@ -2722,6 +2776,7 @@ pub(crate) mod tests {
         shared.watch_registry().wait_for_dispatch();
         heard.lock().unwrap().clear();
         refs.lock().unwrap().clear();
+        let told = [witnesses[0].told(), witnesses[1].told()];
         let since = crate::watch::tasks_started();
         let starts = crate::watch::stream_starts(&root);
         crate::watch::panicking_task_for(&root);
@@ -2784,18 +2839,21 @@ pub(crate) mod tests {
                 walked.refs
             );
         }
+        // What FSEvents tells of the setup only now, late, listeners hear as well.
+        let late =
+            !(witnesses.iter().zip(told)).all(|(witness, told)| witness.told_nothing_since(told));
         for (listeners, heard) in [("repository", &heard), ("ref", &refs)] {
             let heard = heard.lock().unwrap().clone();
             for repo in repos {
                 let times = (heard.iter()).filter(|known| *known == repo).count();
-                let expected = if native { times >= 1 } else { times == 1 };
+                let expected = times == 1 || times > 1 && (native || late);
                 assert!(expected, "{listeners}: {} in {heard:?}", repo.display());
             }
         }
         // The new watcher is quiet no more (polled and per-directory variants): a worktree added
         // later is announced.
         let later = root.join("later");
-        heard_later(&shared, &heard, &root, &main, &later, native);
+        heard_later(&witnesses[0], &heard, &main, &later);
         assert_eq!(times_owed_alone(&root), 0);
     }
 
@@ -3981,33 +4039,29 @@ pub(crate) mod tests {
         assert_eq!(picker.grep(&query, &options).matches.len(), 1);
     }
 
-    // Adds a worktree of `main` at `later`, heard by `root`'s repository listeners. Natively, once
-    // the new streams deliver, it is reported, as their delivery may lag minutes, and heard in 10 s.
+    // Adds a worktree of `main` at `later`, heard by the repository listeners of the index that
+    // `witness` is beside.
     fn heard_later(
-        shared: &SharedFilePicker,
+        witness: &crate::watch::fsevents::Witness,
         heard: &Mutex<Vec<PathBuf>>,
-        root: &Path,
         main: &Path,
         later: &Path,
-        native: bool,
     ) {
-        let told = || heard.lock().unwrap().iter().any(|known| known == later);
-        #[cfg(target_os = "macos")]
-        if native {
-            let _control = crate::watch::until_delivering(root);
-            add_worktree(main, later);
-            let reported = Instant::now();
-            let answer =
-                shared.apply_reported_changes(&SharedFrecency::default(), vec![later.into()]);
-            assert_eq!(answer, crate::ReportedChanges::Applied);
-            let limit = Duration::from_secs(10);
-            let heard = crate::watch::within_product_time(root, reported, limit, 1, told);
-            assert!(heard, "not heard within 10 s of the report");
-            return;
-        }
-        let _ = (shared, root, native);
-        add_worktree(main, later);
-        eventually("a worktree added later is heard", told);
+        let nth = |n: usize| match n {
+            0 => later.to_path_buf(),
+            n => later.with_extension(n.to_string()),
+        };
+        witness.until_heard(
+            || format!("a worktree added later in {:?}", heard.lock().unwrap()),
+            |n| {
+                add_worktree(main, &nth(n));
+                nth(n)
+            },
+            || {
+                let heard = heard.lock().unwrap();
+                (0..crate::watch::fsevents::ATTEMPTS).any(|n| heard.contains(&nth(n)))
+            },
+        );
     }
 
     // Runs `call` on a thread of its own, so that a test bounds its wait for the answer.

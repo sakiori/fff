@@ -27,7 +27,7 @@ pub(in crate::scm) struct GitStatusWorker {
     state: Mutex<Pending>,
     cv: Condvar,
     consumer_spawned: AtomicBool,
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     full_rescans: std::sync::atomic::AtomicUsize,
     // owned by `SharedPickerInner` so the pause survives picker re-creation
     paused: Arc<AtomicBool>,
@@ -44,7 +44,7 @@ impl GitStatusWorker {
             state: Mutex::new(Pending::default()),
             cv: Condvar::new(),
             consumer_spawned: AtomicBool::new(false),
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(test)]
             full_rescans: Default::default(),
             paused,
         })
@@ -126,7 +126,7 @@ impl ScmStatusWorker for GitStatusWorker {
     }
 
     fn request_full_rescan(&self) {
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         self.full_rescans.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.state.lock();
         if self.paused.load(Ordering::Acquire) {
@@ -137,7 +137,7 @@ impl ScmStatusWorker for GitStatusWorker {
         self.cv.notify_one();
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     fn full_rescans_requested(&self) -> usize {
         self.full_rescans.load(Ordering::Relaxed)
     }

@@ -76,11 +76,27 @@ pub(crate) fn classify(
                 signals.classify(path, kind, &mut ignored, &mut ref_changes);
             }
             // A repository whose git dir went is recorded anew when it returns. Linux reports a
-            // watched git dir's own removal too.
+            // watched git dir's own removal too, once nobody holds it open: it may be back by then, and
+            // is asked for again.
             if removed {
-                shared.forget_git_dirs_under(path);
+                let forgotten = shared.forget_git_dirs_under(path).into_iter();
+                let back = forgotten.filter(|work_tree| {
+                    git_workdir != Some(work_tree.as_path())
+                        && git_dir_of(work_tree).is_some_and(|git_dir| git_dir.is_dir())
+                });
+                (git.changes.watches).extend(back.map(GitStateChange::Repository));
             }
             let outside = !path.starts_with(base_path);
+            // The branch HEAD names moved: the status is compared with its commit.
+            let moved = shared.follow_heads(path, removed, &mut git.changes.watches);
+            for work_tree in moved {
+                if git_workdir == Some(work_tree.as_path()) {
+                    git.full_status = true;
+                    git.changes.roots.insert(work_tree);
+                } else if work_tree.starts_with(base_path) && !ignored(&work_tree) {
+                    git.changes.roots.insert(work_tree);
+                }
+            }
             if is_dotgit_change_affecting_status(path, repo) {
                 git.full_status = true;
                 if let Some(workdir) = git_workdir {
@@ -128,19 +144,13 @@ pub(crate) fn classify(
             {
                 (git.changes.watches).push(GitStateChange::Repository(work_tree.to_path_buf()));
             }
-            // A git dir's `logs`, made by HEAD's first update after `git init`, and a hand-made
-            // `info` appear after the git dir was watched: each needs a watch of its own.
-            for (name, change) in [
-                ("logs", GitStateChange::Log as fn(PathBuf) -> GitStateChange),
-                ("info", GitStateChange::Info),
-            ] {
-                if path.file_name().is_some_and(|file| file == name)
-                    && let Some(git_dir) = path.parent()
-                    && is_git_dir(git_dir)
-                    && path.is_dir()
-                {
-                    git.changes.watches.push(change(git_dir.to_path_buf()));
-                }
+            // A hand-made `info` appears after the git dir was watched: it needs a watch of its own.
+            if path.file_name().is_some_and(|file| file == "info")
+                && let Some(git_dir) = path.parent()
+                && is_git_dir(git_dir)
+                && path.is_dir()
+            {
+                (git.changes.watches).push(GitStateChange::Info(git_dir.to_path_buf()));
             }
         }
     }
@@ -153,6 +163,15 @@ pub(crate) fn classify(
             .extend((ref_changes.heads_beside.into_iter()).filter(|(_, beside)| told(beside)));
         changes.resync_refs = ref_changes.resync;
         changes.renewed_refs = ref_changes.renewed;
+    }
+    // Before the status is read and listeners hear, so that both see at least what this does.
+    let changes = &git.changes;
+    let beside = changes.heads_beside.iter().map(|(_, work_tree)| work_tree);
+    let mut refs = changes.ref_roots.iter().chain(beside).peekable();
+    if (!changes.roots.is_empty() || refs.peek().is_some())
+        && let Some(watches) = shared.installed_watches()
+    {
+        watches.look(&changes.roots, refs);
     }
     git
 }
@@ -181,9 +200,8 @@ impl GitChanges {
         if (!self.watches.is_empty() || self.resync_refs || self.follow_refs)
             && let Some(watches) = shared.installed_watches()
         {
-            let announced: Vec<PathBuf> = self.roots.into_iter().collect();
             for change in self.watches {
-                watches.request_git_state(change, &announced);
+                watches.request_git_state(change);
             }
             if self.resync_refs {
                 watches.refs.renew(self.renewed_refs);
@@ -223,8 +241,18 @@ pub(crate) fn announce_git_state(
                 .iter()
                 .any(|known| known.work_tree == **work_tree)
     });
+    if let Some(watches) = shared_picker.installed_watches() {
+        let told = || registered.iter().map(|known| &known.work_tree).chain(own);
+        watches.look(told(), told());
+    }
     if own.is_some() {
         git_status_worker.request_full_rescan();
+    }
+    // Their HEAD may name another ref by now.
+    if let Some(watches) = shared_picker.installed_watches() {
+        for known in &registered {
+            watches.send(WatchTask::FollowHead(known.git_dir.clone(), None));
+        }
     }
     let followed = (shared_picker.installed_watches())
         .filter(|_| within.is_none())
@@ -263,7 +291,7 @@ pub(crate) fn announce_git_state(
     }
 }
 
-// What a batch tells of git state: work trees whose state or refs changed, git dirs and logs to
+// What a batch tells of git state: work trees whose state or refs changed, git dirs and heads to
 // watch, and whether the ref watches follow a ref store or git dir the batch registered.
 #[derive(Default)]
 pub(crate) struct GitChanges {
@@ -280,8 +308,11 @@ pub(crate) struct GitChanges {
 pub(crate) enum GitStateChange {
     // A `.git` appeared in this directory, which the walk had already reached.
     Repository(PathBuf),
-    // This git dir gained its `logs`.
-    Log(PathBuf),
+    // HEAD of this git dir names another ref, or a directory on the way to its ref appeared, or
+    // went, as the one named did.
+    Head(PathBuf, Option<PathBuf>),
+    // Repositories went, and with them the need of what is watched for them.
+    Forgotten,
     // This git dir gained its `info`.
     Info(PathBuf),
 }
@@ -369,9 +400,8 @@ fn git_state_root(
 
 pub(super) fn affects_worktree_state(path_in_git_dir: &Path) -> bool {
     // Only react to changes that rewrite the worktree state: commits,
-    // staging, checkouts, merges, conflict resolution. Ref-only updates
-    // under refs/ (fetch, push, tag writes, pack-refs) do not change
-    // which files are modified/untracked, so we deliberately skip them
+    // staging, checkouts, merges, conflict resolution. Of the refs only
+    // the one HEAD names decides it, and `GitDirs` follows that one:
     // watching refs/ recursively would cost one inotify watch per ref
     // namespace on repos with many branches/remotes.
     if path_in_git_dir == Path::new("index") || path_in_git_dir == Path::new("index.lock") {
@@ -379,13 +409,6 @@ pub(super) fn affects_worktree_state(path_in_git_dir: &Path) -> bool {
     }
 
     if path_in_git_dir == Path::new("HEAD") {
-        return true;
-    }
-
-    // some of the git ops are not involving nethier index nor HEAD change, or sometimes
-    // index updates can arrive too late after the change - that's why we track the log
-    // the actual user action, once user
-    if path_in_git_dir == Path::new("logs/HEAD") {
         return true;
     }
 

@@ -5,6 +5,8 @@ use crate::scan::WatcherStatus;
 pub(super) enum Watched {
     // None is installed; `owed` while the next full scan is to install one, as after a loss.
     Missing { owed: bool },
+    // The system refused its streams: each full scan asks again, and one is pending.
+    Refused,
     // A scan started one and walks once it reports in.
     Installing,
     // Installed; `reporting` once a full scan published with it in place.
@@ -33,6 +35,11 @@ pub(crate) enum Published {
 }
 
 impl Watched {
+    // Whether the next full scan is to install one.
+    pub(super) fn owed(self) -> bool {
+        matches!(self, Self::Missing { owed: true } | Self::Refused)
+    }
+
     // The status, from whether the index watches, was stopped and scans; an owed replacement reads
     // as starting until its rebuild publishes, whose rescan event covers what changed meanwhile.
     pub(super) fn published(self, watch: bool, stopped: bool, running: Running) -> Published {
@@ -50,8 +57,8 @@ impl Watched {
             Watched::Installed { .. } => Published::Ready,
             Watched::Missing { owed: true } => Published::Replacing,
             // As before an index's first scan ended, one whose install failed reads starting.
-            Watched::Missing { .. } if initial => Published::Starting,
-            Watched::Missing { .. } => Published::Failed,
+            Watched::Missing { .. } | Watched::Refused if initial => Published::Starting,
+            Watched::Missing { .. } | Watched::Refused => Published::Failed,
         }
     }
 }
@@ -95,6 +102,7 @@ mod tests {
 
     const MISSING: Watched = Watched::Missing { owed: false };
     const OWED: Watched = Watched::Missing { owed: true };
+    const REFUSED: Watched = Watched::Refused;
     const INSTALLING: Watched = Watched::Installing;
     const INSTALLED: Watched = Watched::Installed { reporting: false };
     const REPORTING: Watched = Watched::Installed { reporting: true };
@@ -115,6 +123,12 @@ mod tests {
         (OWED, true, Nothing, Stopped),
         (OWED, true, Initial, Stopped),
         (OWED, true, Rescan, Stopped),
+        (REFUSED, false, Nothing, Failed),
+        (REFUSED, false, Initial, Starting),
+        (REFUSED, false, Rescan, Failed),
+        (REFUSED, true, Nothing, Stopped),
+        (REFUSED, true, Initial, Stopped),
+        (REFUSED, true, Rescan, Stopped),
         (INSTALLING, false, Nothing, Replacing),
         (INSTALLING, false, Initial, Starting),
         (INSTALLING, false, Rescan, Replacing),
@@ -137,7 +151,7 @@ mod tests {
 
     #[test]
     fn the_status_follows_the_loop_s_state_in_every_combination() {
-        assert_eq!(TABLE.len(), 5 * 2 * 3);
+        assert_eq!(TABLE.len(), 6 * 2 * 3);
         for &(watched, stopped, running, expected) in TABLE {
             let row = (watched, stopped, running);
             assert_eq!(

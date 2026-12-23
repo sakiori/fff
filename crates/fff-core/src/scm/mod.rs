@@ -15,7 +15,7 @@ pub(crate) trait ScmStatusWorker: Send + Sync {
     fn on_workspace_scan(self: Arc<Self>, picker: WeakFilePicker, frecency: SharedFrecency);
     fn enqueue_paths(&self, paths: Vec<PathBuf>);
     fn request_full_rescan(&self);
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     fn full_rescans_requested(&self) -> usize;
     fn drop_pending(&self);
     fn is_idle(&self) -> bool;

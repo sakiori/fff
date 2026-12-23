@@ -1,12 +1,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fff_search::file_picker::FilePicker;
 use fff_search::git::Status;
 use fff_search::{FilePickerOptions, SharedFilePicker, SharedFrecency};
 use tempfile::TempDir;
+
+#[path = "support/fsevents.rs"]
+#[allow(dead_code)]
+mod fsevents;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -17,6 +21,7 @@ fn paused_git_status_ignores_watcher_events_until_resume() {
     git(&base, &["add", "-A"]);
     git(&base, &["commit", "-m", "init", "--no-gpg-sign"]);
 
+    let witness = fsevents::Witness::of(&base);
     let shared = start_picker(&base, true);
     assert!(shared.wait_for_watcher(TIMEOUT), "watcher timed out");
     assert!(
@@ -29,10 +34,16 @@ fn paused_git_status_ignores_watcher_events_until_resume() {
     assert!(shared.is_git_status_paused());
 
     fs::write(base.join("tracked.rs"), "2").unwrap();
-    fs::write(base.join("new.rs"), "1").unwrap();
 
     // the index keeps updating while git status is paused
-    wait_until("new.rs indexed", || indexed(&shared, &base, "new.rs"));
+    witness.until_heard(
+        || "new.rs indexed".to_owned(),
+        |_| {
+            fs::write(base.join("new.rs"), "1").unwrap();
+            base.join("new.rs")
+        },
+        || indexed(&shared, &base, "new.rs"),
+    );
     std::thread::sleep(Duration::from_millis(300));
     assert!(shared.wait_for_git_status(TIMEOUT));
     assert!(!is_modified(status_of(&shared, &base, "tracked.rs")));
@@ -207,14 +218,6 @@ fn status_of(shared: &SharedFilePicker, base: &Path, rel: &str) -> Option<Status
 
 fn is_modified(status: Option<Status>) -> bool {
     status.is_some_and(|s| s.contains(Status::WT_MODIFIED))
-}
-
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + TIMEOUT;
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
 }
 
 fn git(dir: &Path, args: &[&str]) {

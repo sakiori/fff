@@ -17,6 +17,9 @@ pub(crate) enum Change {
     // A path the watcher named, checked again whatever its stat says; `recursive` when it may
     // be a directory created, removed or renamed, whose subtree is walked again.
     Path { path: PathBuf, recursive: bool },
+    // A path one name of a rename came for, the other name perhaps later or never: its content
+    // changed only if its stat says so.
+    Moved(PathBuf),
     // Events may have been lost anywhere below the root.
     Root,
     // Events were lost below this directory: it is walked again, its ignore rules with it.
@@ -29,6 +32,8 @@ pub(crate) enum Change {
     Git(notify::Event),
     // Events were lost for this path of git state: its repositories are announced again.
     LostGit(PathBuf),
+    // Events may have been lost for any git state: every repository is announced again.
+    AllGitLost,
 }
 
 // Paths to check and directories to walk again, as Watchman's pending collection: a directory
@@ -43,6 +48,8 @@ pub(crate) struct ChangedPaths {
     // Every path the watcher named, up to a bound, also below a recursive entry: Watchman's
     // pending collection keeps each, so a walk reports it changed whatever its stat says.
     named: AHashSet<PathBuf>,
+    // Paths a rename named, up to the same bound.
+    moved: AHashSet<PathBuf>,
     ignore_files: AHashSet<PathBuf>,
     // Ignore files, and directories whose events were lost, past their bound: the root's rules
     // are read again.
@@ -60,6 +67,11 @@ pub(crate) struct Pending {
     // Sorted; `true` for a recursive entry. The root alone when the whole tree is checked again.
     pub(crate) entries: Vec<(PathBuf, bool)>,
     pub(crate) named: AHashSet<PathBuf>,
+    // Paths only a rename named: their stat says whether their content changed too.
+    pub(crate) moved: AHashSet<PathBuf>,
+    // The names already added for files that left theirs (see `other_names.rs`).
+    #[cfg(target_os = "macos")]
+    pub(crate) followed: AHashSet<PathBuf>,
     pub(crate) ignore_files: Vec<PathBuf>,
     // Directories whose walk replaces their rules even where no ignore file is known.
     pub(crate) rule_dirs: Vec<PathBuf>,
@@ -78,6 +90,7 @@ impl ChangedPaths {
             children: AHashMap::new(),
             whole_root: false,
             named: AHashSet::new(),
+            moved: AHashSet::new(),
             ignore_files: AHashSet::new(),
             rules_lost: false,
             lost_dirs: AHashSet::new(),
@@ -95,6 +108,12 @@ impl ChangedPaths {
                 Change::Path { path, recursive } => {
                     self.insert(&path, recursive);
                     self.name(path);
+                }
+                Change::Moved(path) => {
+                    self.insert(&path, true);
+                    if self.moved.len() < MAX_BATCH_PATHS {
+                        self.moved.insert(path);
+                    }
                 }
                 Change::Renamed(from, to) => {
                     if self.renames.len() < MAX_BATCH_PATHS {
@@ -126,6 +145,7 @@ impl ChangedPaths {
                         self.git_lost = true;
                     }
                 }
+                Change::AllGitLost => self.git_lost = true,
                 Change::Git(event) => {
                     let Some(path) = event.paths.first() else {
                         continue;
@@ -274,9 +294,14 @@ impl ChangedPaths {
         rule_dirs.sort_unstable();
         let mut ignore_files: Vec<PathBuf> = self.ignore_files.into_iter().collect();
         ignore_files.sort_unstable();
+        let mut moved = self.moved;
+        moved.retain(|path| !self.named.contains(path));
         Pending {
             entries,
             named: self.named,
+            moved,
+            #[cfg(target_os = "macos")]
+            followed: AHashSet::new(),
             ignore_files,
             rule_dirs,
             renames: self.renames,

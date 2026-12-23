@@ -14,7 +14,7 @@ use super::watched::{Running, Watched};
 use super::writer::{Message, Replacement};
 use crate::FileSync;
 use crate::error::Error;
-use crate::rescan_schedule::{Pending, RescanSchedule};
+use crate::rescan_schedule::{Pending, RescanSchedule, pause_after_refusals};
 use crate::rescan_stats::RescanReason;
 use crate::scan::{PostScan, RequestTicket, ScanConfig, ScanJob, ScanSignals};
 use crate::scm::{ScmBackend, ScmWorkspace};
@@ -38,6 +38,8 @@ struct IndexState {
     repository: LoopRepository,
     // What the loop knows of the watcher: the one source of its published status.
     watcher: Watched,
+    // How often in a row the system refused to watch the tree.
+    refusals: u32,
 }
 
 enum Scan {
@@ -62,6 +64,8 @@ struct Walking {
     // The scan serves a recovery: one whose walk fails is owed again, as a repair if it was one.
     recovers: bool,
     repairs: bool,
+    // It serves nothing else than to install a watcher.
+    only_replaces: bool,
 }
 
 impl IndexLoop {
@@ -275,6 +279,7 @@ impl IndexLoop {
                 schedule: RescanSchedule::default(),
                 repository: LoopRepository::default(),
                 watcher: Watched::Missing { owed: false },
+                refusals: 0,
             });
         }
         self.index.as_mut()
@@ -313,6 +318,7 @@ impl IndexLoop {
             schedule: RescanSchedule::default(),
             repository: LoopRepository::default(),
             watcher: Watched::Missing { owed: false },
+            refusals: 0,
         });
         let _ = replaced.send(());
         self.begin_walk(shared, config, frecency, true, Pending::default());
@@ -414,8 +420,7 @@ impl IndexLoop {
             return;
         };
         if let Some(state) = self.index.as_ref() {
-            let owed = state.watcher == Watched::Missing { owed: true };
-            config.install_watcher = owed && config.watch;
+            config.install_watcher = state.watcher.owed() && config.watch;
         }
         let reasons = pending.reasons();
         warn!(%reasons, "Starting a full rescan");
@@ -464,6 +469,7 @@ impl IndexLoop {
             frecency,
             recovers: serves.recovers(),
             repairs: serves.repairs(),
+            only_replaces: serves.only_replaces(),
         }));
         #[cfg(test)]
         if initial {
@@ -519,6 +525,7 @@ impl IndexLoop {
                     } else if picker.background_watcher.is_none() {
                         picker.background_watcher = watcher.take().map(|watcher| *watcher);
                         state.watcher = Watched::Installed { reporting: false };
+                        state.refusals = 0;
                         state.publish_watcher(picker);
                         // A ref listener may have subscribed before the watcher was in place.
                         if let Some(installed) = &picker.background_watcher {
@@ -528,6 +535,29 @@ impl IndexLoop {
                 }
                 // One not installed stops, off the lock.
                 drop(watcher);
+            }
+            // The next rebuild asks the system again. One that was only to follow the tree again leaves
+            // the index as it is: where descriptors are short, a walk misses directories too.
+            Err(Error::FileSystemWatch(e)) if installing => {
+                state.watcher = Watched::Refused;
+                let only_replaces = matches!(&state.scan,
+                    Scan::Walking(walking) if walking.id == scan && walking.only_replaces);
+                // A rescan asked for in between does not make the pause grow.
+                if only_replaces || state.refusals == 0 {
+                    state.refusals += 1;
+                }
+                let pause = pause_after_refusals(state.refusals);
+                state.schedule.recover_at(Instant::now() + pause, false);
+                warn!(
+                    error = %e,
+                    ?pause,
+                    "The system does not watch {}: the index answers from its last scan until it \
+                     does, and it is asked again after a pause",
+                    state.base_path.display()
+                );
+                if only_replaces {
+                    return self.publish(shared, index, scan, Err(Error::FileSystemWatch(e)));
+                }
             }
             Err(e) => {
                 error!(?e, "failed to initialize background watcher");
@@ -589,9 +619,6 @@ impl IndexLoop {
             let watcher = (guard.as_ref())
                 .filter(|_| !cancelled)
                 .and_then(|picker| picker.background_watcher.as_ref())?;
-            if walking.config.install_watcher {
-                watcher.walk_begins();
-            }
             BackgroundWatcher::dir_hook(watcher)
         });
         #[cfg(test)]
@@ -657,6 +684,7 @@ impl IndexLoop {
                         let picker = guard.as_mut()?;
                         let stopped = picker.background_watcher.take();
                         state.watcher = Watched::Missing { owed: false };
+                        state.schedule.forgo_replacement();
                         state.publish_watcher(picker);
                         stopped
                     });
@@ -672,7 +700,10 @@ impl IndexLoop {
                         shared.rescans().record_throttled(reason);
                     }
                     self.reported(shared, initial);
-                    if recovers {
+                    // One the system refused a watcher is owed again already, after a longer pause.
+                    let refused = (self.index.as_ref())
+                        .is_some_and(|state| state.watcher == Watched::Refused);
+                    if recovers && (repairs || !refused) {
                         self.rebuild(shared, repairs);
                     }
                 }
@@ -829,7 +860,7 @@ impl IndexState {
 
     // A stopped watcher is replaced no more: neither a replacement owed nor its rebuild stays.
     fn forgo_replacement(&mut self) {
-        if self.watcher == (Watched::Missing { owed: true }) {
+        if self.watcher.owed() {
             self.watcher = Watched::Missing { owed: false };
         }
         self.schedule.forgo_replacement();
@@ -842,9 +873,8 @@ impl IndexState {
             return;
         }
         let stopped = picker.watcher_stopped();
-        // A replacement is owed only while its rebuild is pending: a breach is logged and counted.
-        let owed = self.watcher == Watched::Missing { owed: true };
-        if owed && !self.cancelled() && !self.schedule.recovers() {
+        // A watcher is owed only while a rebuild is pending: a breach is logged and counted.
+        if self.watcher.owed() && !self.cancelled() && !self.schedule.recovers() {
             error!("A replacement watcher is owed with no rebuild pending");
             #[cfg(test)]
             crate::scan::tests::owed_alone(&self.base_path);

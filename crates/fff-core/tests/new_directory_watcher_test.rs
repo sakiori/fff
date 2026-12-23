@@ -29,6 +29,10 @@ use fff_search::{
     FilePickerOptions, PaginationArgs, QueryParser, SharedFilePicker, SharedFrecency,
 };
 
+#[path = "support/fsevents.rs"]
+#[allow(dead_code)]
+mod fsevents;
+
 // ═══════════════════════════════════════════════════════════════════════
 // Helpers
 // ═══════════════════════════════════════════════════════════════════════
@@ -58,6 +62,7 @@ fn git_init_and_commit(dir: &Path) {
 }
 
 fn make_watched_picker(base: &Path) -> (SharedFilePicker, SharedFrecency) {
+    fsevents::watch_beside(base);
     let shared_picker = SharedFilePicker::default();
     let shared_frecency = SharedFrecency::noop();
 
@@ -97,6 +102,7 @@ fn poll_until(
     description: &str,
     predicate: impl Fn(&FilePicker) -> bool,
 ) -> Duration {
+    let timeout = fsevents::limit(timeout);
     let start = Instant::now();
     loop {
         {
@@ -108,6 +114,7 @@ fn poll_until(
             }
         }
         if start.elapsed() >= timeout {
+            fsevents::told_beside();
             // One final attempt to give a useful error message.
             let guard = shared_picker.read().unwrap();
             let picker = guard.as_ref().unwrap();
@@ -126,6 +133,13 @@ fn poll_until(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn indexed(shared_picker: &SharedFilePicker, name: &str) -> bool {
+    let guard = shared_picker.read().unwrap();
+    (guard.as_ref()).is_some_and(|picker| {
+        (picker.get_files().iter()).any(|f| f.relative_path(picker).contains(name))
+    })
 }
 
 fn grep_plain_count(picker: &FilePicker, query: &str) -> usize {
@@ -277,6 +291,7 @@ fn file_created_after_directory_watch_established() {
 
     git_init_and_commit(&base);
 
+    let witness = fsevents::Witness::of(&base);
     let (shared_picker, _frecency) = make_watched_picker(&base);
     wait_ready(&shared_picker);
 
@@ -288,26 +303,19 @@ fn file_created_after_directory_watch_established() {
     std::thread::sleep(Duration::from_millis(2000));
 
     // Now write a file into the already-watched directory.
-    fs::write(
-        new_dir.join("user.rs"),
-        "pub struct User { name: String }\nconst TOKEN: &str = \"POST_WATCH_USER_TOKEN\";\n",
-    )
-    .unwrap();
-
-    let elapsed = poll_until(
-        &shared_picker,
-        WATCHER_TIMEOUT,
-        "file lib/models/user.rs created after directory watch",
-        |picker| {
-            picker
-                .get_files()
-                .iter()
-                .any(|f| f.relative_path(picker).contains("user.rs"))
+    let user = new_dir.join("user.rs");
+    witness.until_heard(
+        || "file lib/models/user.rs created after directory watch".to_owned(),
+        |_| {
+            let token = "const TOKEN: &str = \"POST_WATCH_USER_TOKEN\";\n";
+            fs::write(
+                &user,
+                format!("pub struct User {{ name: String }}\n{token}"),
+            )
+            .unwrap();
+            user.clone()
         },
-    );
-    eprintln!(
-        "  Post-watch file detected in {:.0}ms",
-        elapsed.as_secs_f64() * 1000.0
+        || indexed(&shared_picker, "user.rs"),
     );
 
     // Grep sanity.
@@ -641,6 +649,7 @@ fn gitignored_new_directory_excluded() {
 
     git_init_and_commit(&base);
 
+    let witness = fsevents::Witness::of(&base);
     let (shared_picker, _frecency) = make_watched_picker(&base);
     wait_ready(&shared_picker);
 
@@ -656,23 +665,16 @@ fn gitignored_new_directory_excluded() {
     // Also create a non-ignored directory to confirm the watcher works.
     let good_dir = base.join("src");
     fs::create_dir(&good_dir).unwrap();
-    fs::write(
-        good_dir.join("app.rs"),
-        "const TOKEN: &str = \"GOOD_SRC_TOKEN\";\n",
-    )
-    .unwrap();
 
     // Wait for the non-ignored file to appear (proves watcher is working).
-    poll_until(
-        &shared_picker,
-        WATCHER_TIMEOUT,
-        "non-ignored file src/app.rs appears",
-        |picker| {
-            picker
-                .get_files()
-                .iter()
-                .any(|f| f.relative_path(picker).contains("app.rs"))
+    let app = good_dir.join("app.rs");
+    witness.until_heard(
+        || "non-ignored file src/app.rs appears".to_owned(),
+        |_| {
+            fs::write(&app, "const TOKEN: &str = \"GOOD_SRC_TOKEN\";\n").unwrap();
+            app.clone()
         },
+        || indexed(&shared_picker, "app.rs"),
     );
 
     // Give extra time for any straggler events from the ignored dir.
