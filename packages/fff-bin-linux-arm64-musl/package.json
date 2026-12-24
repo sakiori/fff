@@ -1,6 +1,6 @@
 {
   "name": "@sakiori/fff-bin-linux-arm64-musl",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "fff native library and shared service executable for Linux ARM64 (musl)",
   "os": ["linux"],
   "cpu": ["arm64"],
