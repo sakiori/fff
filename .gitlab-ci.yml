@@ -44,7 +44,7 @@
 # the runners provide; the runner's cache keeps downloads only. No job that builds a release uses it.
 
 include:
-  - component: gitlab.com/sakiori-oss/ci/pipeline@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/pipeline@0.16.0
     inputs:
       skip:
         # Merge request pipelines and the default branch's pushes, schedules and pipelines started
@@ -55,16 +55,16 @@ include:
           when: never
         - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE !~ /^(push|schedule|web|api)$/
           when: never
-  - component: gitlab.com/sakiori-oss/ci/rust@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/rust@0.16.0
   # The checks every Rust project of the group runs, on the whole workspace and by the commands of
   # .mise/tasks/sakiori-ci-rust.toml, the flow's copy. The root Cargo.toml lets advisories fail
   # without blocking, as Cargo.lock is upstream's (CUSTOM.md, Dependency checks).
-  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/rust-checks@0.16.0
     inputs:
       stage: check
-  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.15.0
-  - component: gitlab.com/sakiori-oss/ci/tools@0.15.0
-  - component: gitlab.com/sakiori-oss/ci/upstream-sync@0.15.0
+  - component: gitlab.com/sakiori-oss/ci/ci-scripts@0.16.0
+  - component: gitlab.com/sakiori-oss/ci/tools@0.16.0
+  - component: gitlab.com/sakiori-oss/ci/upstream-sync@0.16.0
     inputs:
       stage: check
       rules:
@@ -150,7 +150,9 @@ zig-pin:
 # The full test suite with the OS event service behind the watchers (inotify here): no polling
 # interval and no skipped tests, unlike the checks of .git-intake.toml.
 native-tests:
-  extends: .check-rust
+  extends:
+    - .check-rust
+    - .timed-tests
   timeout: 1h
   script:
     - make test-rust
@@ -186,7 +188,9 @@ packages-check:
 # Node.js beside the Rust image's tools, then upstream's tests on bun, which load the same libfff_c:
 # -o build-e2e keeps make from building it again. npm installs the bun .gitlab/scripts/bun pins.
 node-tests:
-  extends: .check-rust
+  extends:
+    - .check-rust
+    - .timed-tests
   timeout: 1h
   variables:
     SAKIORI_CI_TOOLS: node
